@@ -26,6 +26,7 @@ Compara, sobre la misma curva de luz:
         desde los --s3-top mejores por signo.
   En S2 se agrega un H0 proyectado si mejora el H1; en S3, un H0 proyectado
   desde cada H1 libre final distinto. S2 esta apagada por defecto.
+  Con --s3-skip-above X, S3 se saltea si T antes de S3 supera X.
 
 Todos los ajustes son fit_lc.fit_rubin_roman via lrt_engine.run_one_fit_full,
 con los bounds de produccion (independientes de la verdad). Las grillas solo
@@ -430,7 +431,12 @@ def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
 
     # ---------------- S3: perfil de piE (TRF con piE fijo) ----------------
     prof = []
-    if args.s3_radii:
+    b0, b1 = best_of(fits, "H0", ("S1", "S2")), best_of(fits, "H1", ("S1", "S2"))
+    t_before_s3 = b0["chi2"] - b1["chi2"]
+    s3_skipped = bool(args.s3_skip_above is not None and t_before_s3 > args.s3_skip_above)
+    if s3_skipped:
+        print(f"[blind] S3 salteada: T antes de S3 = {t_before_s3:.3f} > {args.s3_skip_above}")
+    if args.s3_radii and not s3_skipped:
         w3 = time.time()
         h0b = best_of(fits, "H0", ("S1", "S2"))
         for sign in (+1, -1):
@@ -484,6 +490,8 @@ def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
         "chi2_h1": h1_best["chi2"],
         "delta_chi2_lrt": h0_best["chi2"] - h1_best["chi2"],
         "by_stage": by_stage,
+        "t_before_s3": t_before_s3,
+        "s3_skipped": s3_skipped,
         "n_trf": len(fits),
         "timing": timing,
     }
@@ -756,6 +764,9 @@ def parse_args(argv=None):
                     help="S3: radios |piE| del perfil con piE fijo (vacio = sin S3)")
     ap.add_argument("--s3-angles", type=int, default=8)
     ap.add_argument("--s3-top", type=int, default=2, help="S3: TRF libres por signo desde el perfil")
+    ap.add_argument("--s3-skip-above", type=float, default=None,
+                    help="saltear S3 si T (mejor H0 - mejor H1) antes de S3 supera este valor; "
+                         "la regla depende solo de los datos y se aplica igual a eventos H0 y H1")
     ap.add_argument("--rho-max", type=float, default=None,
                     help="maximo de rho en H0 y H1 (politica ciega y produccion); por defecto el de produccion")
     ap.add_argument("--no-plots", action="store_true")
@@ -841,7 +852,8 @@ def run_event(h5, args, out_dir, core, fit_lc, load_new_case, run_one_fit_full, 
     if args.summary_csv:
         import csv
         row = {"row": meta["row"], "generating_model": meta["generating_model"],
-               "rho_max": args.rho_max, "n_rubin": len(rubin_points(meta)),
+               "rho_max": args.rho_max, "s3_skip_above": args.s3_skip_above,
+               "s3_skipped": blind["s3_skipped"], "n_rubin": len(rubin_points(meta)),
                "grid_s": blind["timing"]["h0_grid_s"] + blind["timing"]["pie_grid_s"]}
         if prod is not None:
             row.update(prod_chi2_h0=prod.get("chi2_h0"), prod_chi2_h1=prod.get("chi2_h1"),
