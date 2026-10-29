@@ -17,6 +17,13 @@ Compara, sobre la misma curva de luz:
     5. TRF H1 desde: el mejor H0 con piE = 0 (anidado) y el mejor punto de
        la grilla de piE de cada signo de u0;
     6. TRF H0 "proyectado" desde el mejor H1 con piE = 0.
+  Esos pasos son la etapa S1. Etapas que se agregan para medir si valen
+  su costo (el resumen da chi2_H0, chi2_H1, T y tiempo acumulados por etapa):
+    S2: --s2-extra arranques H1 mas por signo de u0 desde la grilla de piE;
+    S3: perfil de piE: TRF con piE fijo (bounds de ancho 2e-6) en una red
+        polar (--s3-radii x --s3-angles, ambos signos de u0) y TRF libres
+        desde los --s3-top mejores por signo.
+  En S2 y S3, si el mejor H1 mejora, se agrega otro H0 proyectado.
 
 Todos los ajustes son fit_lc.fit_rubin_roman via lrt_engine.run_one_fit_full,
 con los bounds de produccion (independientes de la verdad). Las grillas solo
@@ -30,8 +37,8 @@ Uso en CHE (mismas variables de entorno que la produccion):
     export PARALLAX_LSST_BASE=...  OUTPUT_ROOT=...  RUBIN_SIM_DATA_DIR=...
     python blind_fit_policy_one_event.py \
         --config <config congelada LRT_TWO_FIT_V2.json> \
-        --h5 <RUN_DIR>/h5/Event_<row>.h5 \
-        --out-dir <carpeta de salida>
+        --h5 <RUN_DIR>/h5/Event_<row>.h5 [mas H5 ...] \
+        --out-dir <carpeta de salida> [--no-plots] [--summary-csv resumen.csv]
 """
 
 import argparse
@@ -180,24 +187,71 @@ def pie_grid(model_h1, h0_best, radii, n_angles):
 # ============================================================
 
 def make_trf(core, fit_lc, run_one_fit_full, meta_blind, log):
-    def trf(hyp, initial, label, coords):
+    def trf(hyp, initial, label, coords, stage, core_use=None):
         w0 = time.time()
+        h1_like = hyp in ("H1", "H1fix")
         try:
-            rec = run_one_fit_full(core, fit_lc, meta_blind, hyp, dict(initial), label,
-                                   coordinate_mode=coords)
-            out = {"label": label, "hypothesis": hyp, "coords": coords, "initial": dict(initial),
-                   "chi2": float(rec["chi2"]), "t0": rec["t0"], "u0": rec["u0"], "tE": rec["tE"],
-                   "rho": rec["rho"], "piEN": rec.get("piEN"), "piEE": rec.get("piEE"),
+            rec = run_one_fit_full(core_use or core, fit_lc, meta_blind, "H1" if h1_like else "H0",
+                                   dict(initial), label, coordinate_mode=coords)
+            out = {"label": label, "hypothesis": hyp, "stage": stage, "coords": coords,
+                   "initial": dict(initial), "chi2": float(rec["chi2"]), "t0": rec["t0"], "u0": rec["u0"],
+                   "tE": rec["tE"], "rho": rec["rho"], "piEN": rec.get("piEN"), "piEE": rec.get("piEE"),
                    "nfev": rec.get("optimizer_nfev"), "status": "success"}
         except Exception as exc:
-            out = {"label": label, "hypothesis": hyp, "coords": coords, "initial": dict(initial),
-                   "chi2": np.inf, "status": f"error: {type(exc).__name__}: {exc}"}
+            out = {"label": label, "hypothesis": hyp, "stage": stage, "coords": coords,
+                   "initial": dict(initial), "chi2": np.inf, "status": f"error: {type(exc).__name__}: {exc}"}
         out["wall_s"] = time.time() - w0
         log.append(out)
-        print(f"[TRF] {label:28s} {hyp} chi2={out['chi2']:.4f}  ({out['wall_s']:.1f} s)  {out['status']}",
-              flush=True)
+        if hyp != "H1fix":
+            print(f"[TRF {stage}] {label:30s} {hyp} chi2={out['chi2']:.4f}  ({out['wall_s']:.1f} s)  "
+                  f"{out['status']}", flush=True)
         return out
     return trf
+
+
+def fixed_pie_core(core, piEN, piEE, eps=1e-6):
+    """
+    Vista de core con los bounds de produccion salvo piEN/piEE, que quedan
+    fijos (intervalo de ancho 2*eps). El ajuste sigue siendo
+    fit_lc.fit_rubin_roman via run_one_fit_full; lrt_engine no se modifica.
+    """
+    import types
+
+    def apply_bounds_profile(bounds, *, h1, profile):
+        out = core.apply_bounds_profile(bounds, h1=h1, profile=profile)
+        if h1:
+            out["piEN"] = [piEN - eps, piEN + eps]
+            out["piEE"] = [piEE - eps, piEE + eps]
+        return out
+
+    ns = types.SimpleNamespace(**{k: getattr(core, k) for k in (
+        "H0_BOUNDS", "H1_BOUNDS", "BOUNDS_PROFILE", "EPHEMERIDES", "OPTIMIZER_OPTIONS", "FLUX_METHOD")})
+    ns.apply_bounds_profile = apply_bounds_profile
+    return ns
+
+
+def distinct_pie_points(rows, k, skip=0):
+    """Los k mejores puntos (piEN, piEE, chi2) separados entre si, salteando los 'skip' primeros."""
+    order = np.argsort(rows[:, 2])
+    picked = []
+    for j in order:
+        if not np.isfinite(rows[j, 2]):
+            break
+        a = rows[j, :2]
+        if all(np.hypot(*(a - rows[q, :2])) > 0.5 * max(np.hypot(*a), np.hypot(*rows[q, :2]), 0.02)
+               for q in picked):
+            picked.append(j)
+        if len(picked) >= k + skip:
+            break
+    return [rows[j] for j in picked[skip:]]
+
+
+def best_of(fits, hyp, stages):
+    c = [f for f in fits if f["hypothesis"] == hyp and f["stage"] in stages and np.isfinite(f["chi2"])]
+    return min(c, key=lambda f: f["chi2"]) if c else None
+
+
+STAGES = ("S1", "S2", "S3")
 
 
 def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
@@ -228,12 +282,14 @@ def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
     meta_blind["true_params"] = {"t0": starts[0]["t0"], "u0": starts[0]["u0"], "tE": starts[0]["tE"],
                                  "rho": starts[0]["rho"], "piEN": 0.0, "piEE": 0.0}
     trf = make_trf(core, fit_lc, run_one_fit_full, meta_blind, fits)
+    p4 = ("t0", "u0", "tE", "rho")
+    p6 = p4 + ("piEN", "piEE")
 
+    # ---------------- S1: politica base ----------------
     # 3. TRF H0 desde la grilla
-    w0 = time.time()
-    h0_fits = [trf("H0", {k: s[k] for k in ("t0", "u0", "tE", "rho")}, f"H0_grid_{j}", "log_te_rho")
-               for j, s in enumerate(starts)]
-    h0_best = min(h0_fits, key=lambda f: f["chi2"])
+    for j, s in enumerate(starts):
+        trf("H0", {k: s[k] for k in p4}, f"H0_grid_{j}", "log_te_rho", "S1")
+    h0_best = best_of(fits, "H0", ("S1",))
 
     # 4. grilla de piE alrededor del mejor H0 (referencia de paralaje = t0 del mejor H0)
     t0_ref = h0_best["t0"]
@@ -249,22 +305,65 @@ def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
 
     # 5. TRF H1
     base = {"t0": h0_best["t0"], "tE": h0_best["tE"], "rho": h0_best["rho"]}
-    h1_fits = [trf("H1", {**base, "u0": abs(h0_best["u0"]), "piEN": 0.0, "piEE": 0.0},
-                   "H1_embedded_H0", "physical")]
+    trf("H1", {**base, "u0": abs(h0_best["u0"]), "piEN": 0.0, "piEE": 0.0}, "H1_embedded_H0", "physical", "S1")
     for sign in (+1, -1):
-        g = gridp[sign]
-        j = int(np.argmin(g[:, 2]))
-        h1_fits.append(trf("H1", {**base, "u0": sign * abs(h0_best["u0"]),
-                                  "piEN": float(g[j, 0]), "piEE": float(g[j, 1])},
-                           f"H1_pie_grid_u0{'+' if sign > 0 else '-'}", "physical"))
-    h1_best = min(h1_fits, key=lambda f: f["chi2"])
+        for pt in distinct_pie_points(gridp[sign], 1):
+            trf("H1", {**base, "u0": sign * abs(h0_best["u0"]), "piEN": float(pt[0]), "piEE": float(pt[1])},
+                f"H1_pie_grid_u0{'+' if sign > 0 else '-'}_0", "physical", "S1")
 
     # 6. H0 proyectado desde el mejor H1
-    h0_fits.append(trf("H0", {k: h1_best[k] for k in ("t0", "u0", "tE", "rho")},
-                       "H0_projected_from_H1", "log_te_rho"))
-    h0_best = min(h0_fits, key=lambda f: f["chi2"])
-    timing["trf_total_s"] = time.time() - w0 - timing["pie_grid_s"]
+    h1_best = best_of(fits, "H1", ("S1",))
+    trf("H0", {k: h1_best[k] for k in p4}, "H0_projected_S1", "log_te_rho", "S1")
 
+    # ---------------- S2: mas arranques desde la grilla de piE ----------------
+    if args.s2_extra > 0:
+        for sign in (+1, -1):
+            for j, pt in enumerate(distinct_pie_points(gridp[sign], args.s2_extra, skip=1), start=1):
+                trf("H1", {**base, "u0": sign * abs(h0_best["u0"]), "piEN": float(pt[0]), "piEE": float(pt[1])},
+                    f"H1_pie_grid_u0{'+' if sign > 0 else '-'}_{j}", "physical", "S2")
+        h1_new = best_of(fits, "H1", ("S1", "S2"))
+        if h1_new["chi2"] < h1_best["chi2"] - 1e-6:
+            trf("H0", {k: h1_new[k] for k in p4}, "H0_projected_S2", "log_te_rho", "S2")
+
+    # ---------------- S3: perfil de piE (TRF con piE fijo) ----------------
+    prof = []
+    if args.s3_radii:
+        w3 = time.time()
+        h0b = best_of(fits, "H0", ("S1", "S2"))
+        for sign in (+1, -1):
+            for r in args.s3_radii:
+                for ang in np.linspace(0.0, 2 * np.pi, args.s3_angles, endpoint=False):
+                    piEN, piEE = r * np.cos(ang), r * np.sin(ang)
+                    f = trf("H1fix", {"t0": h0b["t0"], "u0": sign * abs(h0b["u0"]), "tE": h0b["tE"],
+                                      "rho": h0b["rho"], "piEN": piEN, "piEE": piEE},
+                            f"H1fix_u0{'+' if sign > 0 else '-'}_r{r:g}_a{ang:.2f}", "physical", "S3",
+                            core_use=fixed_pie_core(core, piEN, piEE))
+                    prof.append((sign, piEN, piEE, f["chi2"], f))
+        timing["s3_profile_s"] = time.time() - w3
+        print(f"[blind] perfil piE: {len(prof)} TRF con piE fijo en {timing['s3_profile_s']:.1f} s")
+        for sign in (+1, -1):
+            rows = np.array([(q[1], q[2], q[3]) for q in prof if q[0] == sign])
+            fby = {(q[1], q[2]): q[4] for q in prof if q[0] == sign}
+            for j, pt in enumerate(distinct_pie_points(rows, args.s3_top)):
+                f0 = fby[(pt[0], pt[1])]
+                trf("H1", {k: f0[k] for k in p6}, f"H1_from_profile_u0{'+' if sign > 0 else '-'}_{j}",
+                    "physical", "S3")
+        h1_new = best_of(fits, "H1", STAGES)
+        if h1_new["chi2"] < best_of(fits, "H1", ("S1", "S2"))["chi2"] - 1e-6:
+            trf("H0", {k: h1_new[k] for k in p4}, "H0_projected_S3", "log_te_rho", "S3")
+
+    # ---------------- resumen acumulado por etapa ----------------
+    by_stage = {}
+    for i, s in enumerate(STAGES):
+        st = STAGES[: i + 1]
+        b0, b1 = best_of(fits, "H0", st), best_of(fits, "H1", st)
+        trf_s = sum(f["wall_s"] for f in fits if f["stage"] in st)
+        by_stage[s] = {"chi2_h0": b0["chi2"], "chi2_h1": b1["chi2"], "T": b0["chi2"] - b1["chi2"],
+                       "h0_label": b0["label"], "h1_label": b1["label"],
+                       "n_trf": sum(1 for f in fits if f["stage"] in st),
+                       "time_s": timing["h0_grid_s"] + timing["pie_grid_s"] + trf_s}
+
+    h0_best, h1_best = best_of(fits, "H0", STAGES), best_of(fits, "H1", STAGES)
     return {
         "t0_candidates": t0s,
         "top_point_scores": top_scores,
@@ -272,6 +371,7 @@ def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
                       "rho": rhos.tolist(), "pie_radii": radii.tolist(), "n_pie_angles": args.n_pie_ang},
         "h0_grid_chi2": grid0,
         "pie_grid": gridp,
+        "pie_profile": np.array([(q[0], q[1], q[2], q[3]) for q in prof]) if prof else np.empty((0, 4)),
         "h0_grid_starts": starts,
         "t0_ref_parallax": t0_ref,
         "fits": fits,
@@ -280,6 +380,7 @@ def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
         "chi2_h0": h0_best["chi2"],
         "chi2_h1": h1_best["chi2"],
         "delta_chi2_lrt": h0_best["chi2"] - h1_best["chi2"],
+        "by_stage": by_stage,
         "n_trf": len(fits),
         "timing": timing,
     }
@@ -395,8 +496,42 @@ def make_plots(meta, blind, prod, out_dir, tag, ephemerides=None):
     fig.suptitle(f"{tag}: grilla de $\\pi_E$ para H1 (cruces: arranques; circulos: TRF)")
     p = out_dir / f"{tag}_pie_grid.png"; fig.savefig(p, dpi=130, bbox_inches="tight"); plt.close(fig); paths.append(p)
 
+    # ---------- 2b. perfil de piE (S3: TRF con piE fijo) ----------
+    pr = blind.get("pie_profile")
+    if pr is not None and len(pr):
+        h1min = blind["chi2_h1"]
+        fig, axes = plt.subplots(1, 2, figsize=(12, 5.2), sharex=True, sharey=True)
+        vals = pr[:, 3] - h1min + 1
+        ok = np.isfinite(vals)
+        vmax = max(10, np.nanmax(vals[ok])) if ok.any() else 10
+        for ax, sign in zip(axes, (1, -1)):
+            q = pr[(pr[:, 0] == sign) & ok]
+            sc = ax.scatter(q[:, 2], q[:, 1], c=q[:, 3] - h1min + 1, norm=LogNorm(1, vmax), cmap="viridis",
+                            s=60, marker="D", edgecolors="k")
+            for f in blind["fits"]:
+                if f["hypothesis"] == "H1" and f["stage"] == "S3" and f["status"] == "success":
+                    if np.sign(f["initial"]["u0"]) != sign:
+                        continue
+                    ax.annotate("", (f["piEE"], f["piEN"]), (f["initial"]["piEE"], f["initial"]["piEN"]),
+                                arrowprops=dict(arrowstyle="->", color="orange"))
+                    ax.plot(f["piEE"], f["piEN"], "o", mfc="none", mec="orange", ms=10, mew=2)
+            if prod is not None and prod.get("final_h1") and np.sign(prod["final_h1"]["u0"]) == sign:
+                ax.plot(prod["final_h1"]["piEE"], prod["final_h1"]["piEN"], "s", mfc="none", mec="red", ms=11,
+                        mew=2, label=f"H1 produccion $\\chi^2$={prod['chi2_h1']:.1f}")
+            if truth.get("piEN") is not None and np.sign(truth["u0"]) == sign:
+                ax.plot(truth["piEE"], truth["piEN"], "*", color="magenta", ms=14, label="verdad (solo referencia)")
+            ax.axhline(0, color="0.7", lw=0.5); ax.axvline(0, color="0.7", lw=0.5)
+            ax.set_xlabel(r"$\pi_{E,E}$"); ax.set_title(f"arranque u0 {'> 0' if sign > 0 else '< 0'}")
+            ax.legend(fontsize=8, loc="lower left")
+        axes[0].set_ylabel(r"$\pi_{E,N}$")
+        fig.colorbar(sc, ax=axes, label=r"$\chi^2(\pi_E\ \mathrm{fijo})-\chi^2_{H1,\min}+1$")
+        fig.suptitle(f"{tag}: perfil de $\\pi_E$ (rombos: TRF con $\\pi_E$ fijo; circulos: TRF libres desde los mejores)")
+        p = out_dir / f"{tag}_pie_profile.png"; fig.savefig(p, dpi=130, bbox_inches="tight"); plt.close(fig)
+        paths.append(p)
+
     # ---------- 3. chi2 de todos los ajustes ----------
-    rows = [(f["label"], f["chi2"], "C0" if f["hypothesis"] == "H0" else "C1") for f in blind["fits"]]
+    rows = [(f"{f['stage']} {f['label']}", f["chi2"], "C0" if f["hypothesis"] == "H0" else "C1")
+            for f in blind["fits"] if f["hypothesis"] in ("H0", "H1")]
     if prod is not None:
         rows += [("H0 produccion (verdad)", prod.get("chi2_h0", np.nan), "red"),
                  ("H1 produccion (verdad)", prod.get("chi2_h1", np.nan), "darkred")]
@@ -405,7 +540,7 @@ def make_plots(meta, blind, prod, out_dir, tag, ephemerides=None):
     ref = np.nanmin(vals[np.isfinite(vals)])
     ax.barh([r[0] for r in rows], vals - ref + 1e-3, color=[r[2] for r in rows])
     ax.set_xscale("log"); ax.set_xlabel(r"$\chi^2-\chi^2_{\min}$ (+1e-3)")
-    txt = f"ciega: T={blind['delta_chi2_lrt']:.3f}"
+    txt = "ciega: " + "  ".join(f"T({s})={v['T']:.2f}" for s, v in blind["by_stage"].items())
     if prod is not None and "delta_chi2_lrt" in prod:
         txt += f"   produccion: T={prod['delta_chi2_lrt']:.3f}"
     ax.set_title(f"{tag}: {txt}")
@@ -472,25 +607,29 @@ def summarize(meta, blind, prod):
         print("verdad (referencia):", {k: round(v, 6) for k, v in meta["truth"].items()})
     print(f"\nCIEGA: {blind['n_trf']} TRF, grilla H0 {blind['timing']['h0_grid_n']} pts "
           f"({blind['timing']['h0_grid_s']:.1f} s), grilla piE {blind['timing']['pie_grid_n']} pts "
-          f"({blind['timing']['pie_grid_s']:.1f} s), TRF {blind['timing']['trf_total_s']:.1f} s")
-    print(f"  chi2_H0 = {blind['chi2_h0']:.4f}  ({blind['h0_best']['label']})")
-    print(f"  chi2_H1 = {blind['chi2_h1']:.4f}  ({blind['h1_best']['label']})")
-    print(f"  T       = {blind['delta_chi2_lrt']:.4f}")
+          f"({blind['timing']['pie_grid_s']:.1f} s)")
+    if "s3_profile_s" in blind["timing"]:
+        print(f"  perfil piE (S3): {blind['timing']['s3_profile_s']:.1f} s")
+    print(f"  {'etapa':5s} {'nTRF':>4s} {'tiempo_s':>8s} {'chi2_H0':>11s} {'chi2_H1':>11s} {'T':>9s}  mejor H0 / mejor H1")
+    for s, v in blind["by_stage"].items():
+        print(f"  {s:5s} {v['n_trf']:4d} {v['time_s']:8.1f} {v['chi2_h0']:11.4f} {v['chi2_h1']:11.4f} "
+              f"{v['T']:9.4f}  {v['h0_label']} / {v['h1_label']}")
     if prod is not None:
         print(f"\nPRODUCCION (verdad): 2 TRF, {prod.get('wall_s', float('nan')):.1f} s")
         print(f"  chi2_H0 = {prod.get('chi2_h0', float('nan')):.4f}")
         print(f"  chi2_H1 = {prod.get('chi2_h1', float('nan')):.4f}")
         print(f"  T       = {prod.get('delta_chi2_lrt', float('nan')):.4f}")
-        print(f"\nciega - produccion:  dchi2_H0 = {blind['chi2_h0'] - prod['chi2_h0']:+.4f}   "
-              f"dchi2_H1 = {blind['chi2_h1'] - prod['chi2_h1']:+.4f}   "
-              f"dT = {blind['delta_chi2_lrt'] - prod['delta_chi2_lrt']:+.4f}")
+        print("\nciega - produccion:")
+        for s, v in blind["by_stage"].items():
+            print(f"  {s}: dchi2_H0 = {v['chi2_h0'] - prod['chi2_h0']:+.4f}   "
+                  f"dchi2_H1 = {v['chi2_h1'] - prod['chi2_h1']:+.4f}   dT = {v['T'] - prod['delta_chi2_lrt']:+.4f}")
     print("=" * 78)
 
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True, help="config congelada de produccion (LRT_TWO_FIT_V2.json)")
-    ap.add_argument("--h5", required=True, help="Event_<row>.h5 materializado por la produccion")
+    ap.add_argument("--h5", required=True, nargs="+", help="uno o mas Event_<row>.h5 materializados")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--no-production", action="store_true", help="no correr la politica de produccion")
     ap.add_argument("--k-h0", type=int, default=3, help="arranques H0 desde la grilla")
@@ -506,6 +645,14 @@ def parse_args(argv=None):
     ap.add_argument("--pie-max", type=float, default=30.0)
     ap.add_argument("--n-pie-r", type=int, default=14)
     ap.add_argument("--n-pie-ang", type=int, default=12)
+    ap.add_argument("--s2-extra", type=int, default=2,
+                    help="S2: arranques H1 extra por signo desde la grilla de piE (0 = sin S2)")
+    ap.add_argument("--s3-radii", type=float, nargs="*", default=[0.1, 0.3, 1.0, 3.0],
+                    help="S3: radios |piE| del perfil con piE fijo (vacio = sin S3)")
+    ap.add_argument("--s3-angles", type=int, default=8)
+    ap.add_argument("--s3-top", type=int, default=2, help="S3: TRF libres por signo desde el perfil")
+    ap.add_argument("--no-plots", action="store_true")
+    ap.add_argument("--summary-csv", default=None, help="agrega una fila por evento a este CSV")
     return ap.parse_args(argv)
 
 
@@ -536,10 +683,20 @@ def main():
 
     out_dir = Path(args.out_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    meta = load_new_case(str(args.h5), core)
+    for h5 in args.h5:
+        try:
+            run_event(h5, args, out_dir, core, fit_lc, load_new_case, run_one_fit_full, run_lrt_fit_policy)
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            print(f"[ERROR] {h5}: {type(exc).__name__}: {exc}", flush=True)
+
+
+def run_event(h5, args, out_dir, core, fit_lc, load_new_case, run_one_fit_full, run_lrt_fit_policy):
+    meta = load_new_case(str(h5), core)
     tag = f"Event_{meta['row']}"
-    print(f"[load] {args.h5}: row={meta['row']}, generado con {meta['generating_model']}, "
-          f"puntos Rubin={len(rubin_points(meta))}, bounds={core.BOUNDS_PROFILE}")
+    print(f"\n[load] {h5}: row={meta['row']}, generado con {meta['generating_model']}, "
+          f"puntos Rubin={len(rubin_points(meta))}, bounds={core.BOUNDS_PROFILE}", flush=True)
 
     prod = None
     if not args.no_production:
@@ -549,21 +706,42 @@ def main():
 
     blind = run_blind_policy(meta, core, fit_lc, run_one_fit_full, args)
     summarize(meta, blind, prod)
-    paths = make_plots(meta, blind, prod, out_dir, tag, ephemerides=core.EPHEMERIDES)
+    paths = [] if args.no_plots else make_plots(meta, blind, prod, out_dir, tag, ephemerides=core.EPHEMERIDES)
 
-    record = {"h5": str(args.h5), "row": meta["row"], "truth": meta.get("truth"),
-              "blind": {k: v for k, v in blind.items() if k not in ("h0_grid_chi2", "pie_grid")},
+    record = {"h5": str(h5), "row": meta["row"], "generating_model": meta["generating_model"],
+              "truth": meta.get("truth"),
+              "blind": {k: v for k, v in blind.items() if k not in ("h0_grid_chi2", "pie_grid", "pie_profile")},
               "production": None if prod is None else {
-                  k: prod.get(k) for k in ("chi2_h0", "chi2_h1", "delta_chi2_lrt", "final_nesting_ok", "wall_s")},
+                  k: prod.get(k) for k in ("chi2_h0", "chi2_h1", "delta_chi2_lrt", "final_nesting_ok", "wall_s",
+                                           "final_h0", "final_h1")},
               "plots": [str(p) for p in paths]}
     jpath = out_dir / f"{tag}_blind_policy.json"
     jpath.write_text(json.dumps(to_jsonable(record), indent=1))
     np.savez_compressed(out_dir / f"{tag}_grids.npz", h0_grid_chi2=blind["h0_grid_chi2"],
-                        pie_grid_u0pos=blind["pie_grid"][1], pie_grid_u0neg=blind["pie_grid"][-1])
+                        pie_grid_u0pos=blind["pie_grid"][1], pie_grid_u0neg=blind["pie_grid"][-1],
+                        pie_profile=blind["pie_profile"])
     print("guardado:", jpath)
     for p in paths:
         print("grafico:", p)
 
+    if args.summary_csv:
+        import csv
+        row = {"row": meta["row"], "generating_model": meta["generating_model"],
+               "n_rubin": len(rubin_points(meta)),
+               "grid_s": blind["timing"]["h0_grid_s"] + blind["timing"]["pie_grid_s"]}
+        if prod is not None:
+            row.update(prod_chi2_h0=prod.get("chi2_h0"), prod_chi2_h1=prod.get("chi2_h1"),
+                       prod_T=prod.get("delta_chi2_lrt"), prod_s=prod.get("wall_s"))
+        for s, v in blind["by_stage"].items():
+            row.update({f"{s}_chi2_h0": v["chi2_h0"], f"{s}_chi2_h1": v["chi2_h1"], f"{s}_T": v["T"],
+                        f"{s}_n_trf": v["n_trf"], f"{s}_time_s": v["time_s"]})
+        cpath = Path(args.summary_csv).expanduser()
+        new = not cpath.exists()
+        with cpath.open("a", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(row))
+            if new:
+                w.writeheader()
+            w.writerow(row)
 
 if __name__ == "__main__":
     main()
