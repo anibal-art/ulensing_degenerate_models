@@ -209,14 +209,23 @@ def make_trf(core, fit_lc, run_one_fit_full, meta_blind, log):
     return trf
 
 
+class CoreView:
+    """core con apply_bounds_profile reemplazado; el resto de los atributos se lee de core."""
+
+    def __init__(self, core, apply_bounds_profile):
+        self.__dict__["_core"] = core
+        self.__dict__["apply_bounds_profile"] = apply_bounds_profile
+
+    def __getattr__(self, name):
+        return getattr(self.__dict__["_core"], name)
+
+
 def fixed_pie_core(core, piEN, piEE, eps=1e-6):
     """
     Vista de core con los bounds de produccion salvo piEN/piEE, que quedan
     fijos (intervalo de ancho 2*eps). El ajuste sigue siendo
     fit_lc.fit_rubin_roman via run_one_fit_full; lrt_engine no se modifica.
     """
-    import types
-
     def apply_bounds_profile(bounds, *, h1, profile):
         out = core.apply_bounds_profile(bounds, h1=h1, profile=profile)
         if h1:
@@ -224,10 +233,23 @@ def fixed_pie_core(core, piEN, piEE, eps=1e-6):
             out["piEE"] = [piEE - eps, piEE + eps]
         return out
 
-    ns = types.SimpleNamespace(**{k: getattr(core, k) for k in (
-        "H0_BOUNDS", "H1_BOUNDS", "BOUNDS_PROFILE", "EPHEMERIDES", "OPTIMIZER_OPTIONS", "FLUX_METHOD")})
-    ns.apply_bounds_profile = apply_bounds_profile
-    return ns
+    return CoreView(core, apply_bounds_profile)
+
+
+def bounded_rho_core(core, rho_max):
+    """
+    Vista de core con los bounds de produccion salvo el maximo de rho
+    (H0 y H1). Se usa para la politica ciega y para la corrida de produccion
+    con la que se compara, asi ambas tienen el mismo espacio de hipotesis.
+    lrt_engine y la config de produccion no se modifican.
+    """
+    def apply_bounds_profile(bounds, *, h1, profile):
+        out = core.apply_bounds_profile(bounds, h1=h1, profile=profile)
+        lo, hi = out["rho"]
+        out["rho"] = [lo, min(hi, rho_max)]
+        return out
+
+    return CoreView(core, apply_bounds_profile)
 
 
 def distinct_pie_points(rows, k, skip=0):
@@ -266,6 +288,8 @@ def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
     u0s = np.logspace(np.log10(args.u0_min), np.log10(args.u0_max), args.n_u0)
     tEs = np.logspace(np.log10(args.te_min), np.log10(args.te_max), args.n_te)
     rhos = np.array(args.rhos, dtype=float)
+    if args.rho_max is not None:
+        rhos = rhos[rhos <= args.rho_max] if np.any(rhos <= args.rho_max) else np.array([args.rho_max])
     model_h0 = build_eval_model(meta, parallax=False, t0_ref=t0s[0], ephemerides=core.EPHEMERIDES)
     w0 = time.time()
     grid0 = h0_grid(model_h0, t0s, u0s, tEs, rhos)
@@ -651,6 +675,8 @@ def parse_args(argv=None):
                     help="S3: radios |piE| del perfil con piE fijo (vacio = sin S3)")
     ap.add_argument("--s3-angles", type=int, default=8)
     ap.add_argument("--s3-top", type=int, default=2, help="S3: TRF libres por signo desde el perfil")
+    ap.add_argument("--rho-max", type=float, default=None,
+                    help="maximo de rho en H0 y H1 (politica ciega y produccion); por defecto el de produccion")
     ap.add_argument("--no-plots", action="store_true")
     ap.add_argument("--summary-csv", default=None, help="agrega una fila por evento a este CSV")
     return ap.parse_args(argv)
@@ -681,6 +707,12 @@ def main():
     from run_one_fit_full import run_one_fit_full
     from lrt_fit_policy import run_lrt_fit_policy
 
+    if args.rho_max is not None:
+        core = bounded_rho_core(core, args.rho_max)
+    probe = core.apply_bounds_profile({}, h1=True, profile=core.BOUNDS_PROFILE)
+    print(f"[bounds] {core.BOUNDS_PROFILE}: rho={probe['rho']} u0={probe['u0']} tE={probe['tE']} "
+          f"piEN={probe.get('piEN')} piEE={probe.get('piEE')}", flush=True)
+
     out_dir = Path(args.out_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     for h5 in args.h5:
@@ -709,6 +741,7 @@ def run_event(h5, args, out_dir, core, fit_lc, load_new_case, run_one_fit_full, 
     paths = [] if args.no_plots else make_plots(meta, blind, prod, out_dir, tag, ephemerides=core.EPHEMERIDES)
 
     record = {"h5": str(h5), "row": meta["row"], "generating_model": meta["generating_model"],
+              "rho_max": args.rho_max,
               "truth": meta.get("truth"),
               "blind": {k: v for k, v in blind.items() if k not in ("h0_grid_chi2", "pie_grid", "pie_profile")},
               "production": None if prod is None else {
@@ -727,7 +760,7 @@ def run_event(h5, args, out_dir, core, fit_lc, load_new_case, run_one_fit_full, 
     if args.summary_csv:
         import csv
         row = {"row": meta["row"], "generating_model": meta["generating_model"],
-               "n_rubin": len(rubin_points(meta)),
+               "rho_max": args.rho_max, "n_rubin": len(rubin_points(meta)),
                "grid_s": blind["timing"]["h0_grid_s"] + blind["timing"]["pie_grid_s"]}
         if prod is not None:
             row.update(prod_chi2_h0=prod.get("chi2_h0"), prod_chi2_h1=prod.get("chi2_h1"),
