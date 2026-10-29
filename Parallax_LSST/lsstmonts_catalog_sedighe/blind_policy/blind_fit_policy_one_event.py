@@ -11,19 +11,21 @@ Compara, sobre la misma curva de luz:
     1. t0 candidatos desde los datos (puntos mas significativos);
     2. grilla H0 en (t0, u0, tE, rho) con flujos perfilados
        (fitting.flux_profile, sin optimizador);
-    3. TRF H0 desde los K mejores puntos distintos de la grilla
-       (coordenadas log_te_rho, como H0 de produccion);
+    3. TRF H0 desde el mejor punto de cada capa de rho de la grilla y los
+       K mejores puntos distintos en (t0, log tE, log rho) (coordenadas
+       log_te_rho, como H0 de produccion);
     4. grilla de piE para H1 alrededor del mejor H0, para u0 > 0 y u0 < 0;
     5. TRF H1 desde: el mejor H0 con piE = 0 (anidado) y el mejor punto de
        la grilla de piE de cada signo de u0;
-    6. TRF H0 "proyectado" desde el mejor H1 con piE = 0.
+    6. TRF H0 "proyectado" (piE = 0) desde cada H1 final distinto.
   Esos pasos son la etapa S1. Etapas que se agregan para medir si valen
   su costo (el resumen da chi2_H0, chi2_H1, T y tiempo acumulados por etapa):
     S2: --s2-extra arranques H1 mas por signo de u0 desde la grilla de piE;
     S3: perfil de piE: TRF con piE fijo (bounds de ancho 2e-6) en una red
         polar (--s3-radii x --s3-angles, ambos signos de u0) y TRF libres
         desde los --s3-top mejores por signo.
-  En S2 y S3, si el mejor H1 mejora, se agrega otro H0 proyectado.
+  En S2 se agrega un H0 proyectado si mejora el H1; en S3, un H0 proyectado
+  desde cada H1 libre final distinto. S2 esta apagada por defecto.
 
 Todos los ajustes son fit_lc.fit_rubin_roman via lrt_engine.run_one_fit_full,
 con los bounds de produccion (independientes de la verdad). Las grillas solo
@@ -67,10 +69,15 @@ def rubin_points(meta):
     return out
 
 
-def t0_candidates(meta, n_max=4, min_sep_days=1.0):
+def t0_candidates(meta, n_max=4, min_sep_days=1.0, n_total=8, z_min=3.0):
     """
-    t0 candidatos desde los datos: tiempos de los puntos con mayor
-    abrillantamiento significativo respecto de la mediana de su banda.
+    t0 candidatos desde los datos:
+      * los n_max puntos con mayor abrillantamiento significativo respecto de
+        la mediana de su banda (separados por mas de min_sep_days);
+      * el centroide de los puntos con z > z_min, pesado por z;
+      * los puntos medios entre candidatos vecinos (el pico puede caer entre
+        observaciones).
+    Hasta n_total candidatos.
     """
     scored = []
     for b in BANDS:
@@ -88,6 +95,19 @@ def t0_candidates(meta, n_max=4, min_sep_days=1.0):
             chosen.append(t)
         if len(chosen) >= n_max:
             break
+    extra = []
+    sig = [(zz, t) for zz, t in scored if zz > z_min]
+    if sig:
+        w = np.array([zz for zz, _ in sig])
+        tt = np.array([t for _, t in sig])
+        extra.append(float(np.sum(w * tt) / np.sum(w)))
+    srt = sorted(chosen)
+    extra += [0.5 * (a + b) for a, b in zip(srt[:-1], srt[1:])]
+    for t in extra:
+        if len(chosen) >= n_total:
+            break
+        if all(abs(t - c) > min_sep_days for c in chosen):
+            chosen.append(t)
     return chosen, scored[:20]
 
 
@@ -164,6 +184,54 @@ def distinct_minima(chi2, t0s, u0s, tEs, rhos, k, min_dlog=0.3, min_dt0=1.0):
         if len(picked) >= k:
             break
     return picked
+
+
+def h0_grid_starts(chi2, t0s, u0s, tEs, rhos, k, min_dlog=0.3, min_dt0=1.0):
+    """
+    Arranques H0 desde la grilla:
+      * el mejor punto de cada capa de rho (siempre hay arranques con rho chico);
+      * los k mejores puntos restantes que no son vecinos de los ya elegidos en
+        (t0, log tE, log rho). u0 no entra en la distancia: con u0 << rho la
+        curva no depende de u0 (lente dentro de la fuente).
+    """
+    def cand(a, b, c, d, origin):
+        return dict(t0=float(t0s[a]), u0=float(u0s[b]), tE=float(tEs[c]), rho=float(rhos[d]),
+                    chi2=float(chi2[a, b, c, d]), origin=origin)
+
+    picked = []
+    for d in range(len(rhos)):
+        sub = np.where(np.isfinite(chi2[:, :, :, d]), chi2[:, :, :, d], np.inf)
+        if np.isfinite(sub).any():
+            a, b, c = np.unravel_index(int(np.argmin(sub)), sub.shape)
+            picked.append(cand(a, b, c, d, f"rho_layer_{d}"))
+
+    def close(x, q):
+        return (abs(x["t0"] - q["t0"]) < min_dt0 and abs(np.log10(x["tE"] / q["tE"])) < min_dlog
+                and abs(np.log10(x["rho"] / q["rho"])) < min_dlog)
+
+    n_extra = 0
+    for flat in np.argsort(chi2, axis=None):
+        if n_extra >= k or not np.isfinite(chi2.flat[flat]):
+            break
+        x = cand(*np.unravel_index(flat, chi2.shape), "top")
+        if not any(close(x, q) for q in picked):
+            picked.append(x)
+            n_extra += 1
+    return picked
+
+
+def distinct_finals(fits, keys=("t0", "u0", "tE", "rho")):
+    """Ajustes con parametros finales distintos (t0 a 0.5 d, |u0| a 0.01, log tE y log rho a 0.05)."""
+    out, seen = [], set()
+    for f in sorted(fits, key=lambda f: f["chi2"]):
+        if not np.isfinite(f["chi2"]):
+            continue
+        key = (round(f["t0"] / 0.5), round(f["u0"] / 0.01), round(np.log10(max(f["tE"], 1e-9)) / 0.05),
+               round(np.log10(max(f["rho"], 1e-12)) / 0.05))
+        if key not in seen:
+            seen.add(key)
+            out.append(f)
+    return out
 
 
 def pie_grid(model_h1, h0_best, radii, n_angles):
@@ -281,7 +349,7 @@ def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
     fits = []
 
     # 1. t0 candidatos desde los datos
-    t0s, top_scores = t0_candidates(meta, n_max=args.n_t0)
+    t0s, top_scores = t0_candidates(meta, n_max=args.n_t0, n_total=args.n_t0_total)
     print("[blind] t0 candidatos:", [round(t, 3) for t in t0s])
 
     # 2. grilla H0
@@ -298,13 +366,14 @@ def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
     print(f"[blind] grilla H0: {grid0.size} puntos en {timing['h0_grid_s']:.1f} s, "
           f"chi2_min={np.nanmin(grid0):.3f}")
 
-    starts = distinct_minima(grid0, t0s, u0s, tEs, rhos, args.k_h0)
+    starts = h0_grid_starts(grid0, t0s, u0s, tEs, rhos, args.k_h0)
+    s_best = min(starts, key=lambda s: s["chi2"])
 
     # El evento "ciego": la referencia de paralaje y el centro de los bounds
     # angostos (que luego se reemplazan por los de produccion) salen de los datos.
     meta_blind = dict(meta)
-    meta_blind["true_params"] = {"t0": starts[0]["t0"], "u0": starts[0]["u0"], "tE": starts[0]["tE"],
-                                 "rho": starts[0]["rho"], "piEN": 0.0, "piEE": 0.0}
+    meta_blind["true_params"] = {"t0": s_best["t0"], "u0": s_best["u0"], "tE": s_best["tE"],
+                                 "rho": s_best["rho"], "piEN": 0.0, "piEE": 0.0}
     trf = make_trf(core, fit_lc, run_one_fit_full, meta_blind, fits)
     p4 = ("t0", "u0", "tE", "rho")
     p6 = p4 + ("piEN", "piEE")
@@ -335,9 +404,11 @@ def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
             trf("H1", {**base, "u0": sign * abs(h0_best["u0"]), "piEN": float(pt[0]), "piEE": float(pt[1])},
                 f"H1_pie_grid_u0{'+' if sign > 0 else '-'}_0", "physical", "S1")
 
-    # 6. H0 proyectado desde el mejor H1
+    # 6. H0 proyectado desde cada H1 final distinto
     h1_best = best_of(fits, "H1", ("S1",))
-    trf("H0", {k: h1_best[k] for k in p4}, "H0_projected_S1", "log_te_rho", "S1")
+    s1_h1 = [f for f in fits if f["hypothesis"] == "H1" and f["stage"] == "S1"]
+    for j, f1 in enumerate(distinct_finals(s1_h1)):
+        trf("H0", {k: f1[k] for k in p4}, f"H0_projected_S1_{j}", "log_te_rho", "S1")
 
     # ---------------- S2: mas arranques desde la grilla de piE ----------------
     if args.s2_extra > 0:
@@ -372,9 +443,9 @@ def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
                 f0 = fby[(pt[0], pt[1])]
                 trf("H1", {k: f0[k] for k in p6}, f"H1_from_profile_u0{'+' if sign > 0 else '-'}_{j}",
                     "physical", "S3")
-        h1_new = best_of(fits, "H1", STAGES)
-        if h1_new["chi2"] < best_of(fits, "H1", ("S1", "S2"))["chi2"] - 1e-6:
-            trf("H0", {k: h1_new[k] for k in p4}, "H0_projected_S3", "log_te_rho", "S3")
+        s3_h1 = [f for f in fits if f["hypothesis"] == "H1" and f["stage"] == "S3"]
+        for j, f1 in enumerate(distinct_finals(s3_h1)):
+            trf("H0", {k: f1[k] for k in p4}, f"H0_projected_S3_{j}", "log_te_rho", "S3")
 
     # ---------------- resumen acumulado por etapa ----------------
     by_stage = {}
@@ -656,20 +727,22 @@ def parse_args(argv=None):
     ap.add_argument("--h5", required=True, nargs="+", help="uno o mas Event_<row>.h5 materializados")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--no-production", action="store_true", help="no correr la politica de produccion")
-    ap.add_argument("--k-h0", type=int, default=3, help="arranques H0 desde la grilla")
-    ap.add_argument("--n-t0", type=int, default=4)
+    ap.add_argument("--k-h0", type=int, default=3,
+                    help="arranques H0 de la grilla ademas del mejor de cada capa de rho")
+    ap.add_argument("--n-t0", type=int, default=4, help="t0 candidatos desde los puntos mas significativos")
+    ap.add_argument("--n-t0-total", type=int, default=8, help="t0 candidatos en total (con centroide y puntos medios)")
     ap.add_argument("--u0-min", type=float, default=1e-3)
     ap.add_argument("--u0-max", type=float, default=3.0)
-    ap.add_argument("--n-u0", type=int, default=14)
+    ap.add_argument("--n-u0", type=int, default=10)
     ap.add_argument("--te-min", type=float, default=0.5)
     ap.add_argument("--te-max", type=float, default=3000.0)
-    ap.add_argument("--n-te", type=int, default=28)
+    ap.add_argument("--n-te", type=int, default=20)
     ap.add_argument("--rhos", type=float, nargs="+", default=[1e-4, 3e-3, 3e-2, 0.3])
     ap.add_argument("--pie-min", type=float, default=0.01)
     ap.add_argument("--pie-max", type=float, default=30.0)
     ap.add_argument("--n-pie-r", type=int, default=14)
     ap.add_argument("--n-pie-ang", type=int, default=12)
-    ap.add_argument("--s2-extra", type=int, default=2,
+    ap.add_argument("--s2-extra", type=int, default=0,
                     help="S2: arranques H1 extra por signo desde la grilla de piE (0 = sin S2)")
     ap.add_argument("--s3-radii", type=float, nargs="*", default=[0.1, 0.3, 1.0, 3.0],
                     help="S3: radios |piE| del perfil con piE fijo (vacio = sin S3)")
