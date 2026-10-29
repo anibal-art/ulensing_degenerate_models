@@ -15,8 +15,8 @@ Compara, sobre la misma curva de luz:
        K mejores puntos distintos en (t0, log tE, log rho) (coordenadas
        log_te_rho, como H0 de produccion);
     4. grilla de piE para H1 alrededor del mejor H0, para u0 > 0 y u0 < 0;
-    5. TRF H1 desde: el mejor H0 con piE = 0 (anidado) y el mejor punto de
-       la grilla de piE de cada signo de u0;
+    5. TRF H1 desde: cada H0 final distinto con piE = 0 (anidado) y el mejor
+       punto de la grilla de piE de cada signo de u0;
     6. TRF H0 "proyectado" (piE = 0) desde cada H1 final distinto.
   Esos pasos son la etapa S1. Etapas que se agregan para medir si valen
   su costo (el resumen da chi2_H0, chi2_H1, T y tiempo acumulados por etapa):
@@ -357,7 +357,11 @@ def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
     tEs = np.logspace(np.log10(args.te_min), np.log10(args.te_max), args.n_te)
     rhos = np.array(args.rhos, dtype=float)
     if args.rho_max is not None:
-        rhos = rhos[rhos <= args.rho_max] if np.any(rhos <= args.rho_max) else np.array([args.rho_max])
+        # capas por debajo del maximo y una capa en el maximo (si no esta)
+        rhos = rhos[rhos <= args.rho_max]
+        if len(rhos) == 0 or rhos.max() < args.rho_max:
+            rhos = np.append(rhos, args.rho_max)
+    print("[blind] capas de rho en la grilla:", rhos.tolist())
     model_h0 = build_eval_model(meta, parallax=False, t0_ref=t0s[0], ephemerides=core.EPHEMERIDES)
     w0 = time.time()
     grid0 = h0_grid(model_h0, t0s, u0s, tEs, rhos)
@@ -396,9 +400,13 @@ def run_blind_policy(meta, core, fit_lc, run_one_fit_full, args):
     timing["pie_grid_n"] = int(sum(len(v) for v in gridp.values()))
     print(f"[blind] grilla piE: {timing['pie_grid_n']} puntos en {timing['pie_grid_s']:.1f} s")
 
-    # 5. TRF H1
+    # 5. TRF H1: anidado desde cada H0 final distinto (el mejor primero) y
+    #    desde la grilla de piE alrededor del mejor H0
     base = {"t0": h0_best["t0"], "tE": h0_best["tE"], "rho": h0_best["rho"]}
-    trf("H1", {**base, "u0": abs(h0_best["u0"]), "piEN": 0.0, "piEE": 0.0}, "H1_embedded_H0", "physical", "S1")
+    s1_h0 = [f for f in fits if f["hypothesis"] == "H0" and f["stage"] == "S1"]
+    for j, f0 in enumerate(distinct_finals(s1_h0)):
+        trf("H1", {"t0": f0["t0"], "u0": abs(f0["u0"]), "tE": f0["tE"], "rho": f0["rho"], "piEN": 0.0, "piEE": 0.0},
+            "H1_embedded_H0" if j == 0 else f"H1_embedded_H0_{j}", "physical", "S1")
     for sign in (+1, -1):
         for pt in distinct_pie_points(gridp[sign], 1):
             trf("H1", {**base, "u0": sign * abs(h0_best["u0"]), "piEN": float(pt[0]), "piEE": float(pt[1])},
