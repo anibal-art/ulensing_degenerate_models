@@ -17,8 +17,17 @@ lrt_engine/sedighe_orbit.py. Everything else follows her code:
              kept if satu <= magni <= thre (fixed limits), error = Ivezic et al. (2019) with
              gamma = 0.038 (u) / 0.039, sigma_sys = 0.005 and the m5 of the visit; noise =
              Gaussian truncated at 3 sigma (the same draw per visit for every orbit).
-  criteria   dchiL = |chi2(baseline) - chi2(true model)| >= 400, three consecutive points
+  criteria   --criteria code (RubinMicroLF.cpp, what produced Flag_lensing of MONTsave*.dat):
+             dchiL = |chi2(baseline) - chi2(true model)| >= 400, three consecutive points
              with |m - mbase| > 3 sigma, FWHM (catalogue) <= timeobs, ndd >= 10.
+             --criteria manuscript (default; paperRubinML, Sect. 2.3-2.4): source detectable
+             in >= 3 filters (DetectionFlag_*), N_data >= 10 kept points, >= 3 points brighter
+             than the baseline by >= 5 sigma, FWHM < timeobs / 2, dchiL >= --dchi2-min (700),
+             peak covered: >= 1 kept point on each side of the time of maximum magnification
+             within FWHM / 2 (operational reading of "the peak is not in a seasonal gap").
+             Both flags are written (flag_<orbit> = the chosen one, flagcode_<orbit>,
+             flagms_<orbit>), with every component, so the sample can be rebuilt with
+             another dchi2 threshold without simulating again.
 
 Output: per-event CSV and a summary comparing with Flag_lensing, N_data and dchiLN of the
 catalogue. With orbit "sedighe", N_data must agree exactly (it does not depend on noise)
@@ -51,7 +60,8 @@ SIGSYS = 0.005
 BANDS = "ugrizy"
 # MONTsave columns, 0-based (1-based list from S. Sajadian minus one)
 C = dict(id=0, flag=1, lat=4, lon=5, tE=20, t0=22, u0=25, piE=28, rho=29, fwhm=30,
-         magb=list(range(43, 49)), blend=list(range(49, 55)), ndata=67, dchiLN=68, xi=74)
+         magb=list(range(43, 49)), blend=list(range(49, 55)), ndata=67, dchiLN=68, xi=74,
+         detflag=list(range(75, 81)))
 
 
 def load_visits(db):
@@ -130,7 +140,8 @@ def magnification(jd, ra, dec, p, rho, parallax):
                                lightcurve_names=["time", "mag", "err_mag"], lightcurve_units=["JD", "mag", "mag"])
     ev.telescopes.append(tel)
     use_fs = rho > 0
-    par = ["None", float(p["t0"])] if parallax is None else [parallax, float(p["t0"])]
+    tpar = float(p.get("t0_parallax", p["t0"]))
+    par = ["None", tpar] if parallax is None else [parallax, tpar]
     if use_fs:
         model = FSPLarge_model.FSPLargemodel(ev, parallax=par)
         vec = [p["t0"], p["u0"], p["tE"], rho]
@@ -146,10 +157,11 @@ def magnification(jd, ra, dec, p, rho, parallax):
     return out
 
 
-def criteria(A, gis, fi_v, m5_v, z_v, magb, fb):
+def criteria(A, gis, tims, fi_v, m5_v, z_v, magb, fb, fwhm):
     fi = fi_v[gis]
     mag = magb[fi] - 2.5 * np.log10(A * fb[fi] + 1.0 - fb[fi])
     keep = (mag >= SATU[fi]) & (mag <= THRE[fi])
+    tk = tims[keep]
     fi, mag, gk = fi[keep], mag[keep], gis[keep]
     e = err_mag(mag, fi, m5_v[gk])
     mo = mag + z_v[gk] * e
@@ -159,7 +171,14 @@ def criteria(A, gis, fi_v, m5_v, z_v, magb, fb):
     # her loop: flag_det when ndw > 2 (points already kept) and the last three kept points
     # deviate by > 3 sigma, i.e. triples (k-2, k-1, k) of kept points with k >= 3
     flag_det = bool(np.any(big[3:] & big[2:-1] & big[1:-2])) if len(big) >= 4 else False
-    return int(keep.sum()), abs(chi3 - chi1), flag_det
+    # manuscript: points brighter than the baseline by >= 5 sigma
+    n5 = int(np.sum(magb[fi] - mo >= 5.0 * e))
+    # manuscript: peak covered; time of maximum magnification on the sampled times
+    tpk = float(tims[int(np.argmax(A))]) if len(A) else np.nan
+    half = 0.5 * fwhm
+    peak_cov = bool(np.any((tk >= tpk - half) & (tk <= tpk)) and np.any((tk >= tpk) & (tk <= tpk + half)))
+    return dict(ndata=int(keep.sum()), dchiL=abs(chi3 - chi1), fdet=int(flag_det),
+                n5sigma=n5, t_peak=tpk, peak_covered=int(peak_cov))
 
 
 def main():
@@ -170,6 +189,11 @@ def main():
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--orbits", nargs="+", default=["sedighe", "astropy", "none"])
     ap.add_argument("--out", default="decision_tests/results/detection_check")
+    ap.add_argument("--chunk", type=int, default=-1, help="process only this slice of the events (0-based)")
+    ap.add_argument("--nchunks", type=int, default=1, help="number of contiguous slices")
+    ap.add_argument("--criteria", choices=["manuscript", "code"], default="manuscript",
+                    help="which flag goes into flag_<orbit> (both are always written)")
+    ap.add_argument("--dchi2-min", type=float, default=700.0, help="manuscript dchi2 threshold")
     args, _ = ap.parse_known_args()
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
 
@@ -180,6 +204,10 @@ def main():
         idx = np.r_[rng.choice(np.where(cat[C["flag"]] == 1)[0], k, replace=False),
                     rng.choice(np.where(cat[C["flag"]] == 0)[0], args.n - k, replace=False)]
         cat = cat.iloc[np.sort(idx)]
+    tag = ""
+    if args.chunk >= 0:
+        cat = cat.iloc[np.array_split(np.arange(len(cat)), args.nchunks)[args.chunk]]
+        tag = f"_{args.chunk:03d}"
     print(f"{len(cat)} events (Flag=1: {int((cat[C['flag']] == 1).sum())})", flush=True)
 
     visits, mjd0 = load_visits(args.opsim)
@@ -202,7 +230,8 @@ def main():
         fb = r[C["blend"]].values.astype(float)
         rec = dict(id=int(r[C["id"]]), lon=lonn, lat=lat, flag_cat=int(r[C["flag"]]), ndata_cat=int(r[C["ndata"]]),
                    dchiL_cat=float(r[C["dchiLN"]]) * int(r[C["ndata"]]), ndd=ndd, n_points_loop=len(gis),
-                   fwhm=float(r[C["fwhm"]]), timeobs=timeobs)
+                   fwhm=float(r[C["fwhm"]]), timeobs=timeobs,
+                   n_detflag_bands=int(np.sum(r[C["detflag"]].values.astype(float) == 1)))
         erng = np.random.default_rng([args.seed, int(r[C["id"]])])
         z_v = truncated_normal(erng, max(ndd, 1))
         if len(gis):
@@ -222,10 +251,15 @@ def main():
                     else:
                         geo = transform_catalog_parameters(row, base, origin_jd, orbit="astropy", verbose=False)
                         A = magnification(jd, c.ra.deg, c.dec.deg, geo, float(r[C["rho"]]), "Annual")
-                    nd, dchiL, fdet = criteria(A, gis, fi_v, m5_v, z_v, magb, fb)
-                    flag = int(rec["fwhm"] <= timeobs and dchiL >= 400.0 and fdet and ndd >= 10)
-                    rec.update({f"ndata_{orb}": nd, f"dchiL_{orb}": dchiL, f"fdet_{orb}": int(fdet),
-                                f"flag_{orb}": flag, f"Amax_{orb}": float(A.max())})
+                    k = criteria(A, gis, tims, fi_v, m5_v, z_v, magb, fb, rec["fwhm"])
+                    fcode = int(rec["fwhm"] <= timeobs and k["dchiL"] >= 400.0 and k["fdet"] and ndd >= 10)
+                    fms = int(rec["n_detflag_bands"] >= 3 and k["ndata"] >= 10 and k["n5sigma"] >= 3
+                              and rec["fwhm"] < 0.5 * timeobs and k["dchiL"] >= args.dchi2_min
+                              and k["peak_covered"])
+                    rec.update({f"{name}_{orb}": val for name, val in k.items()})
+                    rec.update({f"flagcode_{orb}": fcode, f"flagms_{orb}": fms,
+                                f"flag_{orb}": fms if args.criteria == "manuscript" else fcode,
+                                f"Amax_{orb}": float(A.max())})
                 except Exception as exc:                                     # noqa: BLE001
                     rec[f"error_{orb}"] = repr(exc)[:200]
         recs.append(rec)
@@ -233,8 +267,10 @@ def main():
             print(f"  {n_done + 1}/{len(cat)} events, {time.time() - t_start:.0f} s", flush=True)
 
     d = pd.DataFrame(recs)
-    d.to_csv(out / "detection_check.csv", index=False)
-    lines = [f"events: {len(d)} | catalogue Flag=1: {int(d.flag_cat.sum())}"]
+    d.to_csv(out / f"detection_check{tag}.csv", index=False)
+    lines = [f"events: {len(d)} | catalogue Flag=1: {int(d.flag_cat.sum())} | "
+             f"flag_<orbit> = {args.criteria} criteria"
+             + (f" (dchi2 >= {args.dchi2_min:g})" if args.criteria == "manuscript" else "")]
     for orb in args.orbits:
         if f"flag_{orb}" not in d:
             continue
@@ -249,9 +285,9 @@ def main():
         lines.append(f"sedighe -> astropy (same noise): 1 -> 0: {int(((s == 1) & (a == 0)).sum())} | "
                      f"0 -> 1: {int(((s == 0) & (a == 1)).sum())} | unchanged: {np.mean(s == a):.3f}")
     txt = "\n".join(lines)
-    (out / "summary.txt").write_text(txt + "\n")
+    (out / f"summary{tag}.txt").write_text(txt + "\n")
     print("\n" + txt)
-    print(f"\nfiles in {out}/: detection_check.csv, summary.txt")
+    print(f"\nfiles in {out}/: detection_check{tag}.csv, summary{tag}.txt")
 
 
 if __name__ == "__main__":

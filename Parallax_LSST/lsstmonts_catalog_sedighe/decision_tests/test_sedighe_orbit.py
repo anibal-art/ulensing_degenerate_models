@@ -98,7 +98,7 @@ def pylima_A(jd, ra, dec, p, kind="Full", return_event=False):
                                lightcurve=np.c_[ts, np.full_like(ts, 20.0), np.full_like(ts, 0.01)],
                                lightcurve_names=["time", "mag", "err_mag"], lightcurve_units=["JD", "mag", "mag"])
     ev.telescopes.append(tel)
-    model = PSPL_model.PSPLmodel(ev, parallax=[kind, float(p["t0"])])
+    model = PSPL_model.PSPLmodel(ev, parallax=[kind, float(p.get("t0_parallax", p["t0"]))])
     vec = [p["t0"], p["u0"], p["tE"], p["piEN"], p["piEE"], 1.0, 1.0]
     a = np.asarray(model.model_magnification(tel, model.compute_pyLIMA_parameters(vec)), float)
     out = np.empty_like(a)
@@ -108,47 +108,69 @@ def pylima_A(jd, ra, dec, p, kind="Full", return_event=False):
     return out
 
 
-ok_all = True
-for name, e in EVENTS.items():
-    c = SkyCoord(l=e["l"] * u.deg, b=e["b"] * u.deg, frame="galactic").icrs
-    ra, dec = float(c.ra.deg), float(c.dec.deg)
-    row = {"t0": ORIGIN_JD + e["t0"], "tE": e["tE"], "u0": e["u0"], "piEN": e["piE"], "piEE": 0.0}
-    base = {"xi_rad": np.radians(e["xi_deg"]), "l_deg": e["l"], "b_deg": e["b"]}
-    geo = transform_catalog_parameters(row, base, ORIGIN_JD)
+# MONTsave_2 events with strong parallax: with the real orbit the trajectory has no closest
+# approach within t0 +- 5 tE, so transform_catalog_parameters keeps t0_parallax = catalogue
+# t0 and returns a geocentric t0 != t0_parallax (fallback). Real orbit only.
+FALLBACK_EVENTS = {
+    "MS2_11": dict(l=272.50, b=-20.0, t0=886.81185, tE=7.095324, u0=0.485835, piE=6.1039551, xi_deg=1.674027),
+    "MS2_35": dict(l=272.50, b=-20.0, t0=509.62109, tE=20.036588, u0=0.116306, piE=7.2114888, xi_deg=163.804014),
+}
 
-    tau = np.unique(np.r_[np.linspace(e["t0"] - 5 * e["tE"], e["t0"] + 5 * e["tE"], 4001),
-                          np.arange(0.0, 3653.0, 2.0)])
-    jd = ORIGIN_JD + tau
-    A_ref = A_pspl(sajadian_u(tau, e))
-    with earth_orbit("sedighe", origin_jd=ORIGIN_JD):
-        A_sed = pylima_A(jd, ra, dec, geo)
-        A_mir = pylima_A(jd, ra, dec, dict(geo, u0=-geo["u0"]))
-    A_ast = pylima_A(jd, ra, dec, geo)
 
-    rel = lambda A: np.max(np.abs(A / A_ref - 1))
-    ok = rel(A_sed) < TOL
-    ok_all &= ok
-    print(f"\n{name}: geocentric t0 = {geo['t0'] - ORIGIN_JD:.3f} d, u0 = {geo['u0']:+.4f}, tE = {geo['tE']:.3f} d, "
-          f"piEN = {geo['piEN']:+.4f}, piEE = {geo['piEE']:+.4f}")
-    print(f"  Amax reference {A_ref.max():.5f} at t = {tau[np.argmax(A_ref)]:.2f} d | "
-          f"patched pyLIMA {A_sed.max():.5f} at t = {tau[np.argmax(A_sed)]:.2f} d")
-    print(f"  max |A/A_ref - 1|: patched {rel(A_sed):.2e}  [{'PASS' if ok else 'FAIL'}] | "
-          f"controls: Astropy orbit {rel(A_ast):.2e}, mirrored u0 {rel(A_mir):.2e}")
+def main():
+    ok_all = True
+    for name, e in {**EVENTS, **FALLBACK_EVENTS}.items():
+        c = SkyCoord(l=e["l"] * u.deg, b=e["b"] * u.deg, frame="galactic").icrs
+        ra, dec = float(c.ra.deg), float(c.dec.deg)
+        row = {"t0": ORIGIN_JD + e["t0"], "tE": e["tE"], "u0": e["u0"], "piEN": e["piE"], "piEE": 0.0}
+        base = {"xi_rad": np.radians(e["xi_deg"]), "l_deg": e["l"], "b_deg": e["b"]}
+        tau = np.unique(np.r_[np.linspace(e["t0"] - 5 * e["tE"], e["t0"] + 5 * e["tE"], 4001),
+                              np.arange(0.0, 3653.0, 2.0)])
+        jd = ORIGIN_JD + tau
+        fallback = name in FALLBACK_EVENTS
+        if fallback:
+            print(f"\n{name} (fallback case, real orbit only):")
+        else:
+            geo = transform_catalog_parameters(row, base, ORIGIN_JD)
+        if not fallback:
+            A_ref = A_pspl(sajadian_u(tau, e))
+            with earth_orbit("sedighe", origin_jd=ORIGIN_JD):
+                A_sed = pylima_A(jd, ra, dec, geo)
+                A_mir = pylima_A(jd, ra, dec, dict(geo, u0=-geo["u0"]))
+            A_ast = pylima_A(jd, ra, dec, geo)
 
-    # ---- real (Astropy) orbit ----------------------------------------------------
-    geo_r = transform_catalog_parameters(row, base, ORIGIN_JD, orbit="astropy", verbose=False)
-    A_real_ref = A_pspl(sajadian_u_real(tau, e, ra, dec))
-    A_real, ev, tel, order = pylima_A(jd, ra, dec, geo_r, kind="Annual", return_event=True)
-    own = np.empty_like(tel.deltas_positions["photometry"])
-    own[:, order] = tel.deltas_positions["photometry"]
-    mine = (annual_displacement(jd, geo_r["t0"], ORIGIN_JD, orbit="astropy") @ np.column_stack([ev.North, ev.East])).T
-    err_d = np.max(np.abs(mine - own))
-    err_A = np.max(np.abs(A_real / A_real_ref - 1))
-    ok_r = (err_d < 1e-9) and (err_A < TOL)
-    ok_all &= ok_r
-    print(f"  real orbit: geocentric t0 = {geo_r['t0'] - ORIGIN_JD:.3f} d, u0 = {geo_r['u0']:+.4f}, tE = {geo_r['tE']:.3f} d | "
-          f"max |deltas - pyLIMA deltas| {err_d:.1e} AU | max |A/A_ref - 1| {err_A:.2e}  [{'PASS' if ok_r else 'FAIL'}] | "
-          f"Amax real {A_real_ref.max():.4f} vs her orbit {A_ref.max():.4f}")
+            rel = lambda A: np.max(np.abs(A / A_ref - 1))
+            ok = rel(A_sed) < TOL
+            ok_all &= ok
+            print(f"\n{name}: geocentric t0 = {geo['t0'] - ORIGIN_JD:.3f} d, u0 = {geo['u0']:+.4f}, tE = {geo['tE']:.3f} d, "
+                  f"piEN = {geo['piEN']:+.4f}, piEE = {geo['piEE']:+.4f}")
+            print(f"  Amax reference {A_ref.max():.5f} at t = {tau[np.argmax(A_ref)]:.2f} d | "
+                  f"patched pyLIMA {A_sed.max():.5f} at t = {tau[np.argmax(A_sed)]:.2f} d")
+            print(f"  max |A/A_ref - 1|: patched {rel(A_sed):.2e}  [{'PASS' if ok else 'FAIL'}] | "
+                  f"controls: Astropy orbit {rel(A_ast):.2e}, mirrored u0 {rel(A_mir):.2e}")
 
-print("\nRESULT:", "PASS" if ok_all else "FAIL")
-sys.exit(0 if ok_all else 1)
+        # ---- real (Astropy) orbit ----------------------------------------------------
+        geo_r = transform_catalog_parameters(row, base, ORIGIN_JD, orbit="astropy", verbose=False)
+        A_real_ref = A_pspl(sajadian_u_real(tau, e, ra, dec))
+        A_real, ev, tel, order = pylima_A(jd, ra, dec, geo_r, kind="Annual", return_event=True)
+        own = np.empty_like(tel.deltas_positions["photometry"])
+        own[:, order] = tel.deltas_positions["photometry"]
+        tref = geo_r.get("t0_parallax", geo_r["t0"])
+        mine = (annual_displacement(jd, tref, ORIGIN_JD, orbit="astropy") @ np.column_stack([ev.North, ev.East])).T
+        err_d = np.max(np.abs(mine - own))
+        err_A = np.max(np.abs(A_real / A_real_ref - 1))
+        ok_r = (err_d < 1e-9) and (err_A < TOL)
+        if fallback:                                     # the fallback must really be exercised
+            ok_r &= abs(geo_r["t0"] - tref) > 1e-3
+            print(f"  t0_parallax - geocentric t0 = {tref - geo_r['t0']:+.3f} d")
+        ok_all &= ok_r
+        print(f"  real orbit: geocentric t0 = {geo_r['t0'] - ORIGIN_JD:.3f} d, u0 = {geo_r['u0']:+.4f}, tE = {geo_r['tE']:.3f} d | "
+              f"max |deltas - pyLIMA deltas| {err_d:.1e} AU | max |A/A_ref - 1| {err_A:.2e}  [{'PASS' if ok_r else 'FAIL'}] | "
+              f"Amax real {A_real_ref.max():.4f}" + ("" if fallback else f" vs her orbit {A_ref.max():.4f}"))
+
+    print("\nRESULT:", "PASS" if ok_all else "FAIL")
+    sys.exit(0 if ok_all else 1)
+
+
+if __name__ == "__main__":
+    main()

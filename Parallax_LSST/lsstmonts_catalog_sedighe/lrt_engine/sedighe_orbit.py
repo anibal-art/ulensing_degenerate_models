@@ -300,13 +300,17 @@ def transform_catalog_parameters(row, base, origin_jd, orbit="sedighe", verbose=
                 )
             )
 
-    if not roots:
-        raise RuntimeError("No minimum found")
-
-    tref = min(
-        roots,
-        key=lambda x: np.linalg.norm(state(x)[0])
-    )
+    if roots:
+        # Closest approach within t0 +- 5 tE: t0 = t0_parallax = tref.
+        tref = min(
+            roots,
+            key=lambda x: np.linalg.norm(state(x)[0])
+        )
+    else:
+        # No closest approach in the window (strong parallax): keep the
+        # catalogue t0 as the parallax reference time; the geocentric t0
+        # below then differs from t0_parallax.
+        tref = t0
 
     r, v = state(tref)
 
@@ -315,10 +319,14 @@ def transform_catalog_parameters(row, base, origin_jd, orbit="sedighe", verbose=
     e = v/speed
     e_perp = np.array([-e[1], e[0]])
 
+    # u(t) = (t - t0g)*speed*e + u0g*e_perp + piE*delta(t; tref), delta(tref) = 0
+    t0g = tref if roots else tref - float(r @ e)/speed
+
     result = row.copy()
 
     result.update({
-        "t0": float(tref),
+        "t0": float(t0g),
+        "t0_parallax": float(tref),
         "u0": float(r @ e_perp),
         "tE": float(1/speed),
         "piEN": float(piE*e[0]),
@@ -335,7 +343,7 @@ def transform_catalog_parameters(row, base, origin_jd, orbit="sedighe", verbose=
     ) @ basis
 
     reconstructed = (
-        ((jd-tref)*speed)[:, None]*e
+        ((jd-t0g)*speed)[:, None]*e
         + result["u0"]*e_perp
         + piE*delta
     )

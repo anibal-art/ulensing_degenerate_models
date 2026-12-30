@@ -49,6 +49,80 @@ WORKER_CONFIG = {
 if bool(CONFIG["observing"].get("use_roman", False)):
     raise NotImplementedError("This study is Rubin-only (use_roman=false).")
 
+# How the catalogue event becomes pyLIMA parameters.
+#   "geocentric_at_t0" (default, earlier runs): t0 = first visible MAF timestamp
+#       of the field + t0_catalog_days; piE, xi taken as geocentric at t0_par = t0.
+#   "catalog_heliocentric": Sedighe's trajectory (RubinMicroLF.cpp, lightcurve()),
+#       heliocentric line + piE [D(t) - D(origin)] with the real Earth D (astropy),
+#       origin = first night of the OpSim; converted to geocentric (t0, u0, tE,
+#       piEN, piEE, t0_parallax) by sedighe_orbit.transform_catalog_parameters.
+TRAJECTORY = str(CONFIG.get("sedighe", {}).get("trajectory", "geocentric_at_t0"))
+T0_ORIGIN = str(CONFIG["input"].get("t0_origin", "first_maf_timestamp"))
+
+if TRAJECTORY not in ("geocentric_at_t0", "catalog_heliocentric"):
+    raise ValueError(f"unknown sedighe.trajectory {TRAJECTORY!r}")
+if TRAJECTORY == "catalog_heliocentric" and T0_ORIGIN != "first_opsim_night":
+    raise ValueError("sedighe.trajectory=catalog_heliocentric needs input.t0_origin=first_opsim_night")
+if TRAJECTORY == "geocentric_at_t0" and T0_ORIGIN != "first_maf_timestamp":
+    raise ValueError("sedighe.trajectory=geocentric_at_t0 needs input.t0_origin=first_maf_timestamp")
+
+# Optional sample: only these catalogue rows are simulated (the others return
+# status "not_detectable"). CSV with a column "catalog_row".
+_SAMPLE_FILE = CONFIG.get("selection", {}).get("catalog_rows_file")
+_SAMPLE_ROWS = None
+
+
+def sample_rows():
+    """Rows of the configured sample (read once), or None without a sample."""
+    global _SAMPLE_ROWS
+
+    if _SAMPLE_FILE and _SAMPLE_ROWS is None:
+        _SAMPLE_ROWS = frozenset(
+            pd.read_csv(Path(_expand(_SAMPLE_FILE)))["catalog_row"].astype(int).tolist()
+        )
+        print(f"[sample] {len(_SAMPLE_ROWS)} catalogue rows from {_expand(_SAMPLE_FILE)}", flush=True)
+
+    return _SAMPLE_ROWS
+
+_OPSIM_ORIGIN_JD = None
+
+
+def first_opsim_night_jd():
+    """JD of the first visit of the whole OpSim (Sedighe's t = 0)."""
+    global _OPSIM_ORIGIN_JD
+
+    if _OPSIM_ORIGIN_JD is None:
+        import sqlite3
+
+        con = sqlite3.connect(f"file:{WORKER_CONFIG['rubin_opsim_db_path']}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+            table = "observations" if "observations" in tables else "SummaryAllProps"
+            (mjd,) = con.execute(f"select min(observationStartMJD) from {table}").fetchone()
+        finally:
+            con.close()
+        _OPSIM_ORIGIN_JD = float(mjd) + 2400000.5
+        print(f"[t0-origin] first OpSim night: MJD {mjd:.9f}", flush=True)
+
+    return _OPSIM_ORIGIN_JD
+
+
+def apply_t0_from_first_opsim_night(base_row):
+    """t0_jd = first night of the OpSim + t0_catalog_days."""
+    base_row = base_row.copy()
+    t0_catalog_days = float(base_row["t0_catalog_days"])
+
+    if not np.isfinite(t0_catalog_days):
+        raise RuntimeError(f"t0_catalog_days not finite: {t0_catalog_days}")
+
+    origin = first_opsim_night_jd()
+    base_row["t0_reference_jd"] = origin
+    base_row["t0_reference_mjd"] = origin - 2400000.5
+    base_row["t0_reference_source"] = "min(observationStartMJD) of the whole OpSim"
+    base_row["t0_origin"] = "first_opsim_night"
+    base_row["t0_jd"] = origin + t0_catalog_days
+    return base_row
+
 _RUBIN_CONFIGURED = False
 _RAW = None
 _RAW_START = None
@@ -116,20 +190,56 @@ def event_row_from_catalog(base_row):
     """
     Materialized roman_rubin row of one prepared catalogue event.
 
-    tE, u0, rho come from the catalogue; t0 = first visible MAF timestamp
-    + t0_catalog_days; piEN/piEE from piE and xi. For every visible band,
+    geocentric_at_t0: tE, u0, rho come from the catalogue; t0 = first visible
+    MAF timestamp + t0_catalog_days; piEN/piEE from piE and xi.
+    catalog_heliocentric: t0, u0, tE, piEN, piEE, t0_parallax from Sedighe's
+    trajectory with the real Earth orbit (see TRAJECTORY above); rho as given. For every visible band,
     F_source = 10^(0.4 (ZP - m_source)) and F_total = F_source / f_s, with
     f_s = F_source / F_total the catalogue blending factor.
     """
-    piEN, piEE, _ = sc.parallax_components_from_catalog(base_row)
+    if TRAJECTORY == "catalog_heliocentric":
+        from sedighe_orbit import transform_catalog_parameters
+
+        geo = transform_catalog_parameters(
+            {
+                "t0": float(base_row["t0_jd"]),
+                "tE": float(base_row["tE_catalog_days"]),
+                "u0": float(base_row["u0"]),
+                "piEN": float(base_row["piE"]),
+                "piEE": 0.0,
+            },
+            {
+                "xi_rad": float(base_row["xi_rad"]),
+                "l_deg": float(base_row["l_deg"]),
+                "b_deg": float(base_row["b_deg"]),
+            },
+            float(base_row["t0_reference_jd"]),
+            orbit="astropy",
+            verbose=False,
+        )
+        t0, u0, tE = geo["t0"], geo["u0"], geo["tE"]
+        piEN, piEE, t0_parallax = geo["piEN"], geo["piEE"], geo["t0_parallax"]
+    else:
+        piEN, piEE, _ = sc.parallax_components_from_catalog(base_row)
+        t0 = float(base_row["t0_jd"])
+        u0 = float(base_row["u0"])
+        tE = float(base_row["tE_catalog_days"])
+        t0_parallax = t0
+
     active = sc._visible_bands_from_row(base_row, mode=sc.BAND_AVAILABILITY_MODE)
+
+    if str(sc.BAND_AVAILABILITY_MODE).lower() == "all":
+        # With every band allowed, a band whose catalogue source fraction is 0
+        # (source absent there, e.g. MONTsave_2 row 54177 in u) is left out.
+        active = [band for band in active if float(base_row[f"blend_{band}"]) > 0.0]
     mags = {band: float(base_row[band]) for band in sc.SOURCE_MAG_COLUMNS}
 
     row = {
         "catalog_row": int(base_row["catalog_row"]),
-        "t0": float(base_row["t0_jd"]),
-        "u0": float(base_row["u0"]),
-        "tE": float(base_row["tE_catalog_days"]),
+        "t0": float(t0),
+        "t0_parallax": float(t0_parallax),
+        "u0": float(u0),
+        "tE": float(tE),
         "rho": float(base_row["rho"]),
         "piEN": float(piEN),
         "piEE": float(piEE),
@@ -210,6 +320,11 @@ def materialize_event(catalog_row, out_dir, timing=None, generating_model="H1"):
         raise ValueError(f"generating_model must be 'H0' or 'H1', got {generating_model!r}")
 
     t = timing if timing is not None else {}
+
+    rows = sample_rows()
+    if rows is not None and int(catalog_row) not in rows:
+        return {"catalog_row": catalog_row, "status": "not_detectable", "not_in_sample": True, **t}
+
     configure_rubin()
 
     t0 = time.time()
@@ -224,7 +339,10 @@ def materialize_event(catalog_row, out_dir, timing=None, generating_model="H1"):
         }
 
     t0 = time.time()
-    base_row = sc.apply_t0_from_first_maf_timestamp(prepared.iloc[0].copy(), WORKER_CONFIG)
+    if T0_ORIGIN == "first_opsim_night":
+        base_row = apply_t0_from_first_opsim_night(prepared.iloc[0])
+    else:
+        base_row = sc.apply_t0_from_first_maf_timestamp(prepared.iloc[0].copy(), WORKER_CONFIG)
     t["t0_resolve_s"] = time.time() - t0
 
     t0 = time.time()
