@@ -199,6 +199,15 @@ fi
 
 set +u
 
+# ~/.bashrc may export paths of other work (e.g. ~/port_env.sh sets
+# ROMAN_RUBIN_DIR and OUTPUT_ROOT). Keep the ones this job was submitted with.
+_SUBMITTED_PATH_VARS=(MICROLENSING_ROOT ULENSING_DEGENERATE_MODELS_ROOT PARALLAX_LSST_BASE
+                      ROMAN_RUBIN_DIR RUBIN_SIM_DATA_DIR OUTPUT_ROOT)
+declare -A _SUBMITTED_PATH_VALUES=()
+for _v in "${_SUBMITTED_PATH_VARS[@]}"; do
+  _SUBMITTED_PATH_VALUES[$_v]="${!_v-}"
+done
+
 if [[ -f "${HOME}/.bashrc" ]]; then
   source "${HOME}/.bashrc"
 fi
@@ -226,7 +235,19 @@ fi
 
 conda activate pyLIMA_test
 
+for _v in "${_SUBMITTED_PATH_VARS[@]}"; do
+  if [[ -n "${_SUBMITTED_PATH_VALUES[$_v]}" ]]; then
+    if [[ "${!_v-}" != "${_SUBMITTED_PATH_VALUES[$_v]}" ]]; then
+      echo "[env] ${_v}: keeping the submitted value (shell init had set ${!_v-})"
+    fi
+    export "${_v}=${_SUBMITTED_PATH_VALUES[$_v]}"
+  fi
+done
+
 set -u
+
+echo "[env] ROMAN_RUBIN_DIR=${ROMAN_RUBIN_DIR} (git $(git -C "${ROMAN_RUBIN_DIR}" rev-parse --short HEAD))"
+echo "[env] OUTPUT_ROOT=${OUTPUT_ROOT}"
 
 # ------------------------------------------------------------
 # Numerical-library thread control

@@ -187,6 +187,25 @@ def earth_orbit(mode="astropy", origin_jd=None):
         Telescope.compute_parallax = original
 
 
+SURVEY_SPAN_DAYS = (-20.0, 10.0*365.2425 + 20.0)
+SURVEY_GRID_STEP = 0.25
+_SURVEY_EPHEMERIDES = {}
+
+
+def _survey_grid(origin_jd):
+    return origin_jd + np.arange(SURVEY_SPAN_DAYS[0], SURVEY_SPAN_DAYS[1] + SURVEY_GRID_STEP,
+                                 SURVEY_GRID_STEP)
+
+
+def _survey_ephemerides(orbit, origin_jd):
+    """Earth position and velocity on the survey grid (cached per orbit and origin)."""
+    key = (orbit, float(origin_jd))
+    if key not in _SURVEY_EPHEMERIDES:
+        p, v = ephemerides_for(orbit, origin_jd)(_survey_grid(origin_jd))
+        _SURVEY_EPHEMERIDES[key] = (np.asarray(p), np.asarray(v))
+    return _SURVEY_EPHEMERIDES[key]
+
+
 def transform_catalog_parameters(row, base, origin_jd, orbit="sedighe", verbose=True):
     """Sedighe catalogue -> geocentric pyLIMA parameters.
 
@@ -277,9 +296,16 @@ def transform_catalog_parameters(row, base, origin_jd, orbit="sedighe", verbose=
         r, v = state(jd)
         return np.dot(r, v)
 
-    grid = np.linspace(
-        t0-5*tE, t0+5*tE, 1001
-    )
+    # Closest approach over the whole survey (not only t0 +- 5 tE: with a strong
+    # parallax the trajectory can come closer far from the catalogue t0). Coarse
+    # 0.25 d grid, then the stationary point of |r| next to the coarse minimum.
+    coarse = _survey_grid(origin_jd)
+    p_c, v_c = _survey_ephemerides(orbit, origin_jd)
+    r_c = r0 + (coarse-t0)[:, None]*v0 - piE*((p_c-pstart) @ basis)
+    k = int(np.argmin(np.linalg.norm(r_c, axis=1)))
+
+    lo, hi = coarse[max(k-2, 0)], coarse[min(k+2, len(coarse)-1)]
+    grid = np.linspace(lo, hi, max(41, int(np.ceil((hi-lo)/(tE/40)))+1))
 
     r, v = state(grid)
 
@@ -301,16 +327,16 @@ def transform_catalog_parameters(row, base, origin_jd, orbit="sedighe", verbose=
             )
 
     if roots:
-        # Closest approach within t0 +- 5 tE: t0 = t0_parallax = tref.
+        # Closest approach of the survey: t0 = t0_parallax = tref.
         tref = min(
             roots,
             key=lambda x: np.linalg.norm(state(x)[0])
         )
     else:
-        # No closest approach in the window (strong parallax): keep the
-        # catalogue t0 as the parallax reference time; the geocentric t0
-        # below then differs from t0_parallax.
-        tref = t0
+        # No stationary point (the closest approach is at an edge of the
+        # survey): tref = that edge; the geocentric t0 below then differs
+        # from t0_parallax.
+        tref = float(grid[int(np.argmin(np.linalg.norm(r, axis=1)))])
 
     r, v = state(tref)
 

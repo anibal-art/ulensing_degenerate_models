@@ -352,10 +352,14 @@ def materialize_event(catalog_row, out_dir, timing=None, generating_model="H1"):
 
     t0 = time.time()
     passed, metrics, reused = _detectability(i, row, generating_model)
+    # Scalar detectability metrics travel with the result (the runner writes them
+    # to detectability_metrics.jsonl), also for rejected and audit-only rows.
+    det_out = {k: (v.item() if isinstance(v, np.generic) else v) for k, v in (metrics or {}).items()
+               if k.startswith("detectability_") and np.isscalar(v)}
 
     if not passed:
         t["simulate_s"] = time.time() - t0
-        return {"catalog_row": catalog_row, "status": "not_detectable", **t}
+        return {"catalog_row": catalog_row, "status": "not_detectable", **det_out, **t}
 
     if reused is not None:
         model, params, valid = reused
@@ -380,5 +384,6 @@ def materialize_event(catalog_row, out_dir, timing=None, generating_model="H1"):
         "status": "materialized",
         "h5_path": os.path.join(str(out_dir), f"Event_{i}.h5"),
         "global_i": i,
+        **det_out,
         **t,
     }

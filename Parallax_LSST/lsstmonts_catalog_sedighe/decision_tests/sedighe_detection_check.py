@@ -24,7 +24,9 @@ lrt_engine/sedighe_orbit.py. Everything else follows her code:
              in >= 3 filters (DetectionFlag_*), N_data >= 10 kept points, >= 3 points brighter
              than the baseline by >= 5 sigma, FWHM < timeobs / 2, dchiL >= --dchi2-min (700),
              peak covered: >= 1 kept point on each side of the time of maximum magnification
-             within FWHM / 2 (operational reading of "the peak is not in a seasonal gap").
+             within FWHM / 2 (operational reading of "the peak is not in a seasonal gap"); the
+             time of maximum magnification is the minimum of |u(t)| of her trajectory with the
+             chosen orbit on a 0.25 d grid over the whole survey, not a sampled time.
              Both flags are written (flag_<orbit> = the chosen one, flagcode_<orbit>,
              flagms_<orbit>), with every component, so the sample can be rebuilt with
              another dchi2 threshold without simulating again.
@@ -46,7 +48,7 @@ from astropy.coordinates import SkyCoord
 import astropy.units as u
 
 sys.path.insert(0, str(Path.cwd() / "lrt_engine"))
-from sedighe_orbit import earth_orbit, transform_catalog_parameters   # noqa: E402
+from sedighe_orbit import earth_orbit, ephemerides_for, gal_to_icrs, transform_catalog_parameters  # noqa: E402
 from pyLIMA import event, telescopes                                   # noqa: E402
 from pyLIMA.models import PSPL_model, FSPLarge_model                   # noqa: E402
 
@@ -157,7 +159,35 @@ def magnification(jd, ra, dec, p, rho, parallax):
     return out
 
 
-def criteria(A, gis, tims, fi_v, m5_v, z_v, magb, fb, fwhm):
+PEAK_STEP = 0.25
+_EARTH_GRID = {}
+
+
+def earth_grid(orbit, origin_jd):
+    """Earth displacement D(t) - D(0) [AU, ICRS] on the peak-search grid, per orbit."""
+    if orbit not in _EARTH_GRID:
+        tau = np.arange(-20.0, TOBS + 20.0 + PEAK_STEP, PEAK_STEP)
+        eph = ephemerides_for(orbit, origin_jd)
+        pos, _ = eph(origin_jd + tau)
+        pos0, _ = eph(np.array([origin_jd]))
+        _EARTH_GRID[orbit] = (tau, np.asarray(pos) - np.asarray(pos0).reshape(1, 3))
+    return _EARTH_GRID[orbit]
+
+
+def peak_time(t0, tE, u0, piE, xi_deg, lonn, lat, orbit, origin_jd):
+    """Time [d since origin] of the minimum of |u| of her lightcurve() trajectory."""
+    tau, dX = earth_grid("astropy" if orbit == "none" else orbit, origin_jd)
+    lr, br = np.radians(lonn), np.radians(lat)
+    e_l, e_b = gal_to_icrs([[-np.sin(lr), np.cos(lr), 0.0],
+                            [-np.sin(br) * np.cos(lr), -np.sin(br) * np.sin(lr), np.cos(br)]])
+    xi = np.radians(xi_deg)
+    p = 0.0 if orbit == "none" else piE
+    ux = -u0 * np.sin(xi) + (tau - t0) * np.cos(xi) / tE + p * (dX @ e_l)
+    uy = u0 * np.cos(xi) + (tau - t0) * np.sin(xi) / tE + p * (dX @ e_b)
+    return float(tau[int(np.argmin(np.hypot(ux, uy)))])
+
+
+def criteria(A, gis, tims, fi_v, m5_v, z_v, magb, fb, fwhm, tpk):
     fi = fi_v[gis]
     mag = magb[fi] - 2.5 * np.log10(A * fb[fi] + 1.0 - fb[fi])
     keep = (mag >= SATU[fi]) & (mag <= THRE[fi])
@@ -173,8 +203,7 @@ def criteria(A, gis, tims, fi_v, m5_v, z_v, magb, fb, fwhm):
     flag_det = bool(np.any(big[3:] & big[2:-1] & big[1:-2])) if len(big) >= 4 else False
     # manuscript: points brighter than the baseline by >= 5 sigma
     n5 = int(np.sum(magb[fi] - mo >= 5.0 * e))
-    # manuscript: peak covered; time of maximum magnification on the sampled times
-    tpk = float(tims[int(np.argmax(A))]) if len(A) else np.nan
+    # manuscript: peak covered; tpk = time of maximum magnification of the model (peak_time)
     half = 0.5 * fwhm
     peak_cov = bool(np.any((tk >= tpk - half) & (tk <= tpk)) and np.any((tk >= tpk) & (tk <= tpk + half)))
     return dict(ndata=int(keep.sum()), dchiL=abs(chi3 - chi1), fdet=int(flag_det),
@@ -251,7 +280,9 @@ def main():
                     else:
                         geo = transform_catalog_parameters(row, base, origin_jd, orbit="astropy", verbose=False)
                         A = magnification(jd, c.ra.deg, c.dec.deg, geo, float(r[C["rho"]]), "Annual")
-                    k = criteria(A, gis, tims, fi_v, m5_v, z_v, magb, fb, rec["fwhm"])
+                    tpk = peak_time(float(r[C["t0"]]), float(r[C["tE"]]), float(r[C["u0"]]),
+                                    float(r[C["piE"]]), float(r[C["xi"]]), lonn, lat, orb, origin_jd)
+                    k = criteria(A, gis, tims, fi_v, m5_v, z_v, magb, fb, rec["fwhm"], tpk)
                     fcode = int(rec["fwhm"] <= timeobs and k["dchiL"] >= 400.0 and k["fdet"] and ndd >= 10)
                     fms = int(rec["n_detflag_bands"] >= 3 and k["ndata"] >= 10 and k["n5sigma"] >= 3
                               and rec["fwhm"] < 0.5 * timeobs and k["dchiL"] >= args.dchi2_min

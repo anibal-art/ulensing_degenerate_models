@@ -161,6 +161,12 @@ from materialize import materialize_event  # noqa: E402
 import fit_core as core  # noqa: E402
 import fit_lc  # noqa: E402
 
+# The imported roman_rubin must be the checkout this job was given.
+_rr_expected = Path(os.environ["ROMAN_RUBIN_DIR"]).resolve()
+_rr_loaded = Path(fit_lc.__file__).resolve().parent
+if _rr_loaded != _rr_expected:
+    raise SystemExit(f"roman_rubin imported from {_rr_loaded}, expected ROMAN_RUBIN_DIR={_rr_expected}")
+
 from load_new_event import load_new_case  # noqa: E402
 from lrt_fit_policy import (  # noqa: E402
     POLICY_NAME,

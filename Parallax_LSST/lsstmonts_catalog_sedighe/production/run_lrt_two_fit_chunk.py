@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -245,6 +246,12 @@ os.environ[
 import fit_core as core  # noqa: E402
 
 import fit_lc  # noqa: E402
+
+# The imported roman_rubin must be the checkout this job was given.
+_rr_expected = Path(os.environ["ROMAN_RUBIN_DIR"]).resolve()
+_rr_loaded = Path(fit_lc.__file__).resolve().parent
+if _rr_loaded != _rr_expected:
+    raise SystemExit(f"roman_rubin imported from {_rr_loaded}, expected ROMAN_RUBIN_DIR={_rr_expected}")
 
 from load_new_event import load_new_case  # noqa: E402
 from lrt_fit_policy import (  # noqa: E402
@@ -873,6 +880,19 @@ CHECKPOINT_COLUMNS = [
 ]
 
 
+detectability_metrics_path = materialization_status_path.parent / "detectability_metrics.jsonl"
+
+
+def append_detectability_metrics(catalog_row, result):
+    """One JSON line per row with the pre-fit detectability metrics (if computed)."""
+    metrics = {k: v for k, v in result.items() if k.startswith("detectability_")}
+    if not metrics:
+        return
+    clean = {k: (None if isinstance(v, float) and not math.isfinite(v) else v) for k, v in metrics.items()}
+    with open(detectability_metrics_path, "a") as fh:
+        fh.write(json.dumps({"catalog_row": int(catalog_row), **clean}) + "\n")
+
+
 def write_materialization_checkpoint():
     """
     Atomically persist the completed ordered prefix of this chunk.
@@ -1452,6 +1472,8 @@ for catalog_row in range(
         time.time()
         - row_start_time
     )
+
+    append_detectability_metrics(catalog_row, result)
 
     status = str(
         result["status"]

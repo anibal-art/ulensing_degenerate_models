@@ -108,12 +108,14 @@ def pylima_A(jd, ra, dec, p, kind="Full", return_event=False):
     return out
 
 
-# MONTsave_2 events with strong parallax: with the real orbit the trajectory has no closest
-# approach within t0 +- 5 tE, so transform_catalog_parameters keeps t0_parallax = catalogue
-# t0 and returns a geocentric t0 != t0_parallax (fallback). Real orbit only.
+# MONTsave_2 events with strong parallax (real orbit only): their closest approach is far
+# from the catalogue t0 (MS2_78: catalogue t0 = 160 d, closest approach of the survey at
+# about 529 d); transform_catalog_parameters must find the closest approach of the whole
+# survey, which the check below compares with a brute-force search of |u|.
 FALLBACK_EVENTS = {
     "MS2_11": dict(l=272.50, b=-20.0, t0=886.81185, tE=7.095324, u0=0.485835, piE=6.1039551, xi_deg=1.674027),
     "MS2_35": dict(l=272.50, b=-20.0, t0=509.62109, tE=20.036588, u0=0.116306, piE=7.2114888, xi_deg=163.804014),
+    "MS2_78": dict(l=272.50, b=-20.0, t0=160.12842, tE=57.598053, u0=0.373008, piE=2.9089019, xi_deg=8.522239),
 }
 
 
@@ -129,7 +131,7 @@ def main():
         jd = ORIGIN_JD + tau
         fallback = name in FALLBACK_EVENTS
         if fallback:
-            print(f"\n{name} (fallback case, real orbit only):")
+            print(f"\n{name} (strong parallax, real orbit only):")
         else:
             geo = transform_catalog_parameters(row, base, ORIGIN_JD)
         if not fallback:
@@ -160,9 +162,13 @@ def main():
         err_d = np.max(np.abs(mine - own))
         err_A = np.max(np.abs(A_real / A_real_ref - 1))
         ok_r = (err_d < 1e-9) and (err_A < TOL)
-        if fallback:                                     # the fallback must really be exercised
-            ok_r &= abs(geo_r["t0"] - tref) > 1e-3
-            print(f"  t0_parallax - geocentric t0 = {tref - geo_r['t0']:+.3f} d")
+        if fallback:                                     # closest approach of the whole survey
+            grid = np.arange(-20.0, 3672.0, 0.05)
+            t_min = grid[int(np.argmin(sajadian_u_real(grid, e, ra, dec)))]
+            ok_peak = abs((tref - ORIGIN_JD) - t_min) < 0.1
+            ok_r &= ok_peak
+            print(f"  t0_parallax = {tref - ORIGIN_JD:.3f} d, brute-force min |u| at {t_min:.2f} d "
+                  f"[{'PASS' if ok_peak else 'FAIL'}], t0_parallax - geocentric t0 = {tref - geo_r['t0']:+.3f} d")
         ok_all &= ok_r
         print(f"  real orbit: geocentric t0 = {geo_r['t0'] - ORIGIN_JD:.3f} d, u0 = {geo_r['u0']:+.4f}, tE = {geo_r['tE']:.3f} d | "
               f"max |deltas - pyLIMA deltas| {err_d:.1e} AU | max |A/A_ref - 1| {err_A:.2e}  [{'PASS' if ok_r else 'FAIL'}] | "

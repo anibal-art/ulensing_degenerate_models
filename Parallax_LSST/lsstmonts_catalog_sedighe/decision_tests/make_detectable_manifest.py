@@ -1,6 +1,10 @@
 #!/usr/bin/env python
 """Sample manifest for the LRT: catalogue rows detectable with Sedighe's criteria.
 
+--criteria code (default): the criteria of RubinMicroLF.cpp, which produced the
+Flag_lensing of MONTsave_2 (flagcode_<orbit> of the detection check).
+--criteria manuscript: the paperRubinML criteria, described below.
+
 Reads the merged output of sedighe_detection_check.py (detection_check.csv),
 applies the manuscript criteria (paperRubinML, Sect. 2.3-2.4) from the stored
 components, with the dchi2 threshold given here, and writes the detectable rows
@@ -23,12 +27,66 @@ ap.add_argument("--csv", default="decision_tests/results/detection_check_full/de
 ap.add_argument("--orbit", default="astropy", choices=["astropy", "sedighe", "none"])
 ap.add_argument("--catalog", required=True, help="catalogue file, e.g. data_sedighe/MONTsave_2.dat")
 ap.add_argument("--n-total", type=int, default=100000)
-ap.add_argument("--dchi2-min", type=float, default=700.0)
+ap.add_argument("--dchi2-min", type=float, default=700.0, help="manuscript criteria only")
+ap.add_argument("--criteria", choices=["code", "manuscript", "screen"], default="code",
+                help="code: RubinMicroLF.cpp (what produced Flag_lensing); manuscript: paperRubinML "
+                     "Sect. 2.3-2.4; screen: Delta chi2 (true model with parallax vs best constant "
+                     "baseline per band, noiseless) from a pipeline screening run")
+ap.add_argument("--screen-glob", help="detectability_metrics.jsonl files of the screening run (glob)")
+ap.add_argument("--screen-dchi2-min", type=float, default=400.0)
 ap.add_argument("--out", default="production/data/montsave2_detectable_astropy.csv")
 args, _ = ap.parse_known_args()
 
+if args.criteria == "screen":
+    import glob, json
+    files = sorted(glob.glob(args.screen_glob))
+    if not files:
+        raise SystemExit(f"no files match {args.screen_glob}")
+    recs = [json.loads(line) for f in files for line in open(f) if line.strip()]
+    m = pd.DataFrame(recs).drop_duplicates("catalog_row", keep="last")
+    key = "detectability_delta_chi2_const_asimov"
+    if len(m) != args.n_total or m.catalog_row.nunique() != args.n_total:
+        raise SystemExit(f"expected {args.n_total} rows in the screening run, got {len(m)} "
+                         f"(rows {m.catalog_row.min()}..{m.catalog_row.max()})")
+    if m[key].isna().any():
+        raise SystemExit(f"{int(m[key].isna().sum())} rows without {key}")
+    ids = pd.read_csv(args.catalog, sep=r"\s+", header=None, usecols=[0])[0].astype(int)
+    sel = m.loc[m[key] >= args.screen_dchi2_min, ["catalog_row"]].sort_values("catalog_row")
+    sel["catalog_event_id"] = ids.to_numpy()[sel.catalog_row.to_numpy()]
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sel.to_csv(out, index=False)
+    print(f"screen: Delta chi2 (true model vs constant baseline, noiseless) >= {args.screen_dchi2_min:g}: "
+          f"{len(sel)} of {len(m)} rows -> {out}")
+    for thr in (100, 400, 700, 800, 1000):
+        print(f"  >= {thr:5d}: {int((m[key] >= thr).sum()):6d}")
+    raise SystemExit(0)
+
 d = pd.read_csv(args.csv)
 o = args.orbit
+if args.criteria == "code":
+    f = f"flagcode_{o}"
+    if f not in d.columns:
+        raise SystemExit(f"column {f} missing (old detection check output?)")
+    missing = d[d[f].isna()]
+    if len(missing):
+        raise SystemExit(f"{len(missing)} events have no {f} (e.g. ids {missing['id'].head(10).tolist()})")
+    ids = pd.read_csv(args.catalog, sep=r"\s+", header=None, usecols=[0])[0].astype(int)
+    row_of = pd.Series(range(len(ids)), index=ids.to_numpy())
+    if len(d) != args.n_total or d["id"].nunique() != args.n_total:
+        raise SystemExit(f"expected {args.n_total} distinct ids, got {len(d)} ({d['id'].nunique()} distinct)")
+    sel = d.loc[d[f] == 1, ["id"]].rename(columns={"id": "catalog_event_id"})
+    sel.insert(0, "catalog_row", row_of.loc[sel["catalog_event_id"].to_numpy()].to_numpy())
+    sel = sel.sort_values("catalog_row")
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sel.to_csv(out, index=False)
+    print(f"code criteria (dchiL >= 400, 3 consecutive 3-sigma points, FWHM <= timeobs, ndd >= 10), "
+          f"orbit {o}: {len(sel)} of {len(d)} rows -> {out}")
+    for name, cut in [("dchiL >= 400", d[f"dchiL_{o}"] >= 400), ("3 consecutive 3-sigma", d[f"fdet_{o}"] == 1),
+                      ("FWHM <= timeobs", d.fwhm <= d.timeobs)]:
+        print(f"  {name:24s}: {int(cut.sum()):6d} pass")
+    raise SystemExit(0)
 f = f"flagms_{o}"
 need = [f"ndata_{o}", f"n5sigma_{o}", f"dchiL_{o}", f"peak_covered_{o}", "n_detflag_bands", "fwhm", "timeobs"]
 absent = [c for c in need if c not in d.columns]

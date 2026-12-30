@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """End-to-end check of the catalog_heliocentric mode of lrt_engine/materialize.py.
 
-For a few MONTsave_2 rows (two of them in the fallback case of
-transform_catalog_parameters, t0_parallax != t0), the row that materialize builds
+For a few MONTsave_2 rows (10, 34 and 77 with a strong parallax: their closest
+approach is far from the catalogue t0), the row that materialize builds
 (event_row_from_catalog after apply_t0_from_first_opsim_night) must give, with
 pyLIMA's annual parallax, the magnification of Sedighe's lightcurve() with the real
 Earth orbit (oracle sajadian_u_real of test_sedighe_orbit.py). Only the model is
@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path.cwd() / "decision_tests"))
 import materialize as mz                      # noqa: E402
 import test_sedighe_orbit as tso              # noqa: E402  (helpers only; main() is guarded)
 
-ROWS = [1, 4, 10, 34]          # 0-based file rows; 10 and 34 (ids 11, 35) are fallback cases
+ROWS = [1, 4, 10, 34, 77]      # 0-based file rows; 10, 34, 77 (ids 11, 35, 78): strong parallax
 TOL = 1e-6
 
 if mz.TRAJECTORY != "catalog_heliocentric":
@@ -54,12 +54,16 @@ for row_index in ROWS:
     A_row = tso.pylima_A(jd, r["ra"], r["dec"], r, kind="Annual")
     err = float(np.max(np.abs(A_row / A_ref - 1)))
     fallback = abs(r["t0"] - r["t0_parallax"]) > 1e-3
-    ok = err < TOL
+    grid = np.arange(-20.0, 3672.0, 0.05)
+    t_min = grid[int(np.argmin(tso.sajadian_u_real(grid, e, r["ra"], r["dec"])))]
+    ok_peak = abs((r["t0_parallax"] - tso.ORIGIN_JD) - t_min) < 0.1
+    ok = (err < TOL) and ok_peak
     ok_all &= ok
     print(f"row {row_index} (id {int(base['catalog_event_id'])}): t0 = {r['t0'] - tso.ORIGIN_JD:.3f} d, "
           f"t0_parallax = {r['t0_parallax'] - tso.ORIGIN_JD:.3f} d{' (fallback)' if fallback else ''}, "
           f"u0 = {r['u0']:+.4f}, tE = {r['tE']:.3f} d, piEN = {r['piEN']:+.4f}, piEE = {r['piEE']:+.4f}, "
-          f"bands {r['active_bands']} | max |A/A_ref - 1| = {err:.2e} [{'PASS' if ok else 'FAIL'}]")
+          f"bands {r['active_bands']} | max |A/A_ref - 1| = {err:.2e}, closest approach of the survey "
+          f"{t_min:.2f} d [{'PASS' if ok else 'FAIL'}]")
 
 print("\nRESULT:", "PASS" if ok_all else "FAIL")
 sys.exit(0 if ok_all else 1)
