@@ -250,8 +250,8 @@
   },
   "selection": {
     "prefit_detectability": {
-      "enabled": true,
-      "audit_only": true,
+      "enabled": false,
+      "audit_only": false,
       "reference_model": "no_parallax",
       "bands": "rubin",
       "peak_window_tE": 1.0,
@@ -263,7 +263,8 @@
       "nsigma": 3.0,
       "min_nsigma_points": 6,
       "min_delta_chi2_per_point": 2.0,
-      "max_nearest_peak_distance_tE": null
+      "max_nearest_peak_distance_tE": null,
+      "note": "Disabled: the sample is selection.catalog_rows_file (Sedighe's manuscript criteria with the real orbit). audit_only=true would reject every event before the fit."
     },
     "catalog_rows_file": "${PARALLAX_LSST_BASE}/lsstmonts_catalog_sedighe/production/data/montsave2_detectable_astropy.csv",
     "catalog_rows_note": "Rows detectable with Sedighe's criteria (RubinMicroLF.cpp) and the real Earth orbit, from decision_tests/sedighe_detection_check.py on baseline_v5.3.0 (make_detectable_manifest.py)."
