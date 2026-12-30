@@ -45,9 +45,15 @@ if args.criteria == "screen":
     recs = [json.loads(line) for f in files for line in open(f) if line.strip()]
     m = pd.DataFrame(recs).drop_duplicates("catalog_row", keep="last")
     key = "detectability_delta_chi2_const_asimov"
-    if len(m) != args.n_total or m.catalog_row.nunique() != args.n_total:
-        raise SystemExit(f"expected {args.n_total} rows in the screening run, got {len(m)} "
-                         f"(rows {m.catalog_row.min()}..{m.catalog_row.max()})")
+    # rows without metrics are accepted only if the pipeline marked them invalid
+    st = pd.concat(pd.read_csv(Path(f).parent / "materialization_status.csv") for f in files)
+    invalid = set(st.loc[st.status == "invalid_catalog_row", "catalog_row"].astype(int))
+    missing = set(range(args.n_total)) - set(m.catalog_row.astype(int))
+    if missing - invalid or len(m) + len(missing) != args.n_total:
+        raise SystemExit(f"{len(missing - invalid)} rows without metrics that are not invalid catalogue rows "
+                         f"(e.g. {sorted(missing - invalid)[:10]}); {len(m)} rows with metrics")
+    if missing:
+        print(f"invalid catalogue rows (no metrics, left out of the sample): {sorted(missing)}")
     if m[key].isna().any():
         raise SystemExit(f"{int(m[key].isna().sum())} rows without {key}")
     ids = pd.read_csv(args.catalog, sep=r"\s+", header=None, usecols=[0])[0].astype(int)
