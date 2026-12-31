@@ -8,8 +8,9 @@
 set +e; set +u; set +o pipefail
 LIST="$1"; CFG="$2"; OUTD="$3"; CHUNK="$4"; shift 4
 EXTRA=("$@")
-source ~/frr_refactor/blind_env.sh
-export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+source /share/storage3/rubin/microlensing/romanrubin/ulensing_degenerate_models/Parallax_LSST/lsstmonts_catalog_sedighe/blind_policy/blind_env.sh
+echo "[env] ROMAN_RUBIN_DIR=$ROMAN_RUBIN_DIR ($(git -C "$ROMAN_RUBIN_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null) $(git -C "$ROMAN_RUBIN_DIR" rev-parse --short HEAD 2>/dev/null))"
+echo "[env] repo $(git -C "$ULENSING_DEGENERATE_MODELS_ROOT" rev-parse --short HEAD 2>/dev/null) | policy md5 $(md5sum "$B/blind_fit_policy_one_event.py" | cut -c1-32)"
 ID="${SLURM_ARRAY_TASK_ID:?sin SLURM_ARRAY_TASK_ID}"
 START=$((ID * CHUNK + 1)); END=$(((ID + 1) * CHUNK))
 mkdir -p "$OUTD/summary"
@@ -21,6 +22,6 @@ while read -r H5; do
 done < <(sed -n "${START},${END}p" "$LIST")
 echo "[task $ID] lineas $START-$END, pendientes ${#TODO[@]} | $(hostname) | $(date)"
 [ "${#TODO[@]}" -eq 0 ] && exit 0
-python "$B/blind_fit_policy_one_event.py" --config "$CFG" --h5 "${TODO[@]}" --out-dir "$OUTD" \
+"$PY" "$B/blind_fit_policy_one_event.py" --config "$CFG" --h5 "${TODO[@]}" --out-dir "$OUTD" \
   --no-plots --summary-csv "$OUTD/summary/task_${ID}_${SLURM_JOB_ID}.csv" "${EXTRA[@]}"
 echo "[task $ID] rc=$? | $(date)"
