@@ -267,6 +267,6 @@
       "note": "Disabled: the sample is selection.catalog_rows_file (Sedighe's manuscript criteria with the real orbit). audit_only=true would reject every event before the fit."
     },
     "catalog_rows_file": "${PARALLAX_LSST_BASE}/lsstmonts_catalog_sedighe/production/data/montsave2_detectable_astropy.csv",
-    "catalog_rows_note": "Rows detectable with Sedighe's criteria (RubinMicroLF.cpp) and the real Earth orbit, from decision_tests/sedighe_detection_check.py on baseline_v5.3.0 (make_detectable_manifest.py)."
+    "catalog_rows_note": "Rows detectable with Sedighe's code criteria (RubinMicroLF.cpp: dchiL >= 400, 3 consecutive 3-sigma points, FWHM <= timeobs, ndd >= 10) with the real Earth orbit, baseline_v5.3.0 (decision_tests/sedighe_detection_check.py, run detection_check_ms2; make_detectable_manifest.py --criteria code): 42076 rows."
   }
 }
