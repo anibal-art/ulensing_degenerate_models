@@ -75,16 +75,31 @@ Paths below are relative to this directory.
 - `detectability.py`: the pre-fit detectability gate. Its Delta chi2 is
   computed from the noiseless model magnitudes with the real errors (Asimov),
   not from the simulated noisy points.
-- `lrt_fit_policy.py`: **the fit policy used so far**, `lrt_two_fit_policy_v2`.
-  It is **not blind**: H1 starts from the truth, H0 from the shared truth
-  (log tE, log rho); one TRF fit per hypothesis.
+- `lrt_fit_policy.py`: `lrt_two_fit_policy_v2`, the policy of the LSSTMONTS
+  production. It is **not blind**: H1 starts from the truth, H0 from the shared
+  truth (log tE, log rho); one TRF fit per hypothesis. Superseded by the blind
+  policy below; the blind script still runs it on each event for comparison.
 - `run_one_fit_full.py`: bounds and the call to `fit_lc.fit_rubin_roman`.
 - `fit_core.py`, `numerical_safeguards.py`, `policy_diagnostics.py`,
   `load_new_event.py`: support for the fits.
-- **Blind fit policy:** not in the repository yet. It lives in
-  `~/frr_refactor/blind_policy/blind_fit_policy_one_event.py` on che
-  (version v5 plus `blind_v6.patch`), with `audit_blind_policy.py` and pilot
-  outputs. It has not been verified and no production has used it.
+
+### `blind_policy/`: the blind fit policy
+
+- `blind_fit_policy_one_event.py` (frozen v6, md5
+  `815535b79cfc1387a98c64c05df9b8b3`): the LRT policy that uses no true value:
+  t0 candidates from the data, H0 grid, local H0/H1 fits, piE profile if T <= 20,
+  H0 refit from every H1. Run with `--rho-max 0.1 --s3-skip-above 20`. Reads
+  materialized H5 files; all fits go through `run_one_fit_full`. Its history
+  v1 to v6 is in git (October 2026). Described in the slides
+  `blind_policy_slides_2.pdf` (pilot of 500 + 500 LSSTMONTS events).
+- `run_blind_full.slurm`: SLURM array over a list of H5 files; resumable.
+- `blind_env.sh`: paths of the blind runs on che (sets everything explicitly;
+  does not source `~/.bashrc`).
+- `audit_blind_policy.py`, `plot_policy_pilot.py`, `figs_policy_pilot/`:
+  audit and figures of the October pilot. `pick_events.py`,
+  `run_blind_batch*.slurm`, `s3_ablation.py`, `step13.py`,
+  `check_step13.py`, `jax_check.py`, `h0_list.txt`, `h1_list.txt`:
+  development scripts and pilot event lists.
 
 ### `production/`: runners and SLURM
 
@@ -95,17 +110,23 @@ Paths below are relative to this directory.
   and `submit_*_array.sh`: SLURM arrays on che.
 - `merge_lsstmonts_production.py`, `finalize_h0_calibration.py`: merge chunk
   outputs; freeze the H0 calibration sample.
+- `materialize_rows_chunk.py`: materialize the H5 files of one chunk of a
+  config's sample (`--generating-model H0|H1`), without fitting; input of the
+  blind policy. Calls `materialize.materialize_event`; resumable.
 - `archive_chunk_artifacts.py`: pack each finished chunk into one TAR with a
   SHA256 checksum. `lrt_json_io.py`: atomic JSON writes.
 
 ### `production/data/`: samples
 
 - `montsave2_detectable_astropy.csv` (`catalog_row, catalog_event_id`;
-  41,579 rows, commit `85f6107`): MONTsave_2 rows with noiseless
-  Delta chi2 >= 400 (true model with parallax against a constant baseline,
-  real orbit, baseline_v5.3.0). **Not the LRT sample**: this Delta chi2 is not a
-  calibrated detection test. A detection test calibrated on a null distribution
-  will replace it.
+  42,076 rows, commit `65a9eaa`): **the H1 sample of the LRT**. MONTsave_2
+  rows passing Sedighe's code criteria (dchiL >= 400, 3 consecutive 3-sigma
+  points, FWHM <= timeobs, ndd >= 10) with parallax and the real orbit,
+  baseline_v5.3.0 (`detection_check_ms2`). Commit `85f6107` held an earlier
+  noiseless-screening sample, not used.
+- `montsave2_h0_detectable_noparallax.csv` (50,694 rows, commit `20429e2`):
+  **the H0 null sample**: rows passing the same criteria simulated without
+  parallax (`detection_check_noparallax`).
 - `columns_104`: MONTsave_2 column names.
 - `h0_generated_sample_frozen.csv`, `profiling_sample_frozen_100.csv`,
   `dev_excluded_rows.json`: LSSTMONTS-era samples.
@@ -116,11 +137,12 @@ Paths below are relative to this directory.
   OpSim baseline_v5.3.5, t0 from the first MAF timestamp, pre-fit gate on.
 - `production/LRT_TWO_FIT_V2_MONTSAVE2.json`: MONTsave_2, baseline_v5.3.0,
   `trajectory = catalog_heliocentric`, `t0_origin = first_opsim_night`,
-  bands `all`, sample from `catalog_rows_file`, pre-fit gate off. Its
-  `catalog_rows_note` still says the rows come from Sedighe's criteria; the
-  file now holds the noiseless Delta chi2 >= 400 sample (see above).
+  bands `all`, sample from `catalog_rows_file` (the H1 sample), pre-fit gate off.
+- `production/LRT_TWO_FIT_V2_MONTSAVE2_H0NULL.json`: identical except
+  `run_name` and the sample (the H0 null sample); simulate with
+  `generating_model` H0.
 - `production/LRT_TWO_FIT_V2_MONTSAVE2_SCREEN.json`: all MONTsave_2 rows,
-  pre-fit gate in `audit_only`, used to produce the sample above.
+  pre-fit gate in `audit_only`, used for the noiseless screening (not used).
 - `validation/`, `repro/`: frozen benchmark, history and reproducibility
   configs (see `configs/README.md`).
 
