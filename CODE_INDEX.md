@@ -1,9 +1,23 @@
 # Code index: ulensing_degenerate_models
 
 Where each part of the hidden-parallax study lives, what it does, and what it
-depends on. It describes the repository as it is now (branch
-`sedighe-orbit-validation`). Keep it up to date in the same commit as any change
+depends on. It describes the repository as it is now (branch `main`).
+Keep it up to date in the same commit as any change
 that adds, moves or retires one of the pieces listed here.
+
+## Branches
+
+All work is done on `main`; it is the only branch. The branches below were
+merged into `main` and deleted on 2026-12-30. To recreate one:
+`git branch <name> <commit>`.
+
+| Branch | Last commit | Content |
+|---|---|---|
+| `cleanup/hidden-parallax-lrt` | `f3d5c2f` | LRT clean-up, September 2026 |
+| `feat/lrt-timeout-laggards` | `5ba57ab` | 600 s fit timeout and laggard records |
+| `feat/chunk-artifact-archives` | `5ea9c3b` | one TAR archive per production chunk |
+| `port-roman-rubin-main` | `35d6f77` | the pipeline on roman_rubin `main` |
+| `sedighe-orbit-validation` | `91bf33f` | Sedighe catalogue validation, MONTsave_2, this documentation |
 
 ## Scope: this repository versus roman_rubin
 
